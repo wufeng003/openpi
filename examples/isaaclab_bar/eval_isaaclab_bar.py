@@ -1,0 +1,202 @@
+# Copyright 2026 The RLinf Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Evaluate an OpenPI Bar policy through Isaac Lab and a policy server."""
+
+import argparse
+import json
+import logging
+import random
+import time
+from pathlib import Path
+
+import imageio.v2 as imageio
+import numpy as np
+import torch
+
+LOGGER = logging.getLogger(__name__)
+DEFAULT_PROMPT = "Pick up the bar and insert it into the slot"
+INTERFACE = "isaaclab_bar_v1"
+
+
+def _numpy(value):
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().numpy()
+    return np.asarray(value)
+
+
+def make_observation(policy_obs: dict, prompt: str) -> dict:
+    """Create the same two-image and 32-D state input used by training."""
+    parts = []
+    for side in ("left", "right"):
+        for name, width in (
+            (f"joint_pos_{side}", 7),
+            (f"eef_pos_{side}_b", 3),
+            (f"eef_quat_{side}_b", 4),
+            (f"gripper_{side}_pos", 2),
+        ):
+            value = _numpy(policy_obs[name])
+            if value.ndim != 2 or value.shape[0] != 1 or value.shape[1] < width:
+                raise ValueError(f"Expected {name} shape (1, >= {width}), got {value.shape}")
+            parts.append(value[0, :width])
+    state = np.concatenate(parts).astype(np.float32)
+    if not np.isfinite(state).all():
+        raise ValueError("Robot state contains non-finite values")
+
+    observation = {"state": state, "prompt": prompt}
+    for camera in ("zed_left", "zed_right"):
+        image = _numpy(policy_obs[camera])
+        if image.ndim != 4 or image.shape[0] != 1 or image.shape[-1] != 3 or image.dtype != np.uint8:
+            raise ValueError(f"Expected {camera} uint8 shape (1, H, W, 3), got {image.dtype} {image.shape}")
+        observation[camera] = np.ascontiguousarray(image[0])
+    return observation
+
+
+def _check_action_chunk(result: dict, replan_steps: int) -> np.ndarray:
+    actions = np.asarray(result["actions"], dtype=np.float32)
+    if actions.ndim != 2 or actions.shape[1] != 16 or actions.shape[0] < replan_steps:
+        raise ValueError(f"Expected actions shape (H >= {replan_steps}, 16), got {actions.shape}")
+    if not np.isfinite(actions).all():
+        raise ValueError("Policy returned non-finite actions")
+    for start in (3, 11):
+        norms = np.linalg.norm(actions[:, start : start + 4], axis=-1)
+        if not np.allclose(norms, 1.0, atol=1e-3):
+            raise ValueError("Policy returned non-unit pose quaternions")
+    if not np.all(np.isin(actions[:, [7, 15]], [-1.0, 1.0])):
+        raise ValueError("Policy returned gripper actions outside {-1, 1}")
+    return actions
+
+
+def rollout(env, client, success_term, *, horizon: int, replan_steps: int, prompt: str, video_path=None) -> dict:
+    """Run one closed-loop episode with the Bar success condition."""
+    obs, _ = env.reset()
+    client.reset()
+    actions = None
+    action_index = 0
+    inferences = 0
+    frames = 0
+    success = False
+    reason = "horizon"
+    started = time.monotonic()
+    writer = imageio.get_writer(video_path, fps=20) if video_path is not None else None
+    try:
+        while frames < horizon:
+            request = make_observation(obs["policy"], prompt)
+            if writer is not None:
+                writer.append_data(request["zed_left"])
+            if actions is None or action_index >= replan_steps:
+                actions = _check_action_chunk(client.infer(request), replan_steps)
+                action_index = 0
+                inferences += 1
+            command = torch.as_tensor(actions[action_index].copy(), dtype=torch.float32, device=env.device).unsqueeze(0)
+            obs, _, terminated, truncated, _ = env.step(command)
+            action_index += 1
+            frames += 1
+            # Isaac Lab automatically resets terminated environments inside step().
+            if bool(terminated[0]) or bool(truncated[0]):
+                reason = "terminated" if bool(terminated[0]) else "truncated"
+                break
+            if bool(success_term.func(env, **success_term.params)[0]):
+                success = True
+                reason = "success"
+                break
+    finally:
+        if writer is not None:
+            writer.close()
+    return {
+        "success": success,
+        "reason": reason,
+        "steps": frames,
+        "inferences": inferences,
+        "elapsed_seconds": time.monotonic() - started,
+    }
+
+
+def main() -> None:
+    """Launch Isaac Lab and evaluate one policy server against the Bar task."""
+    from isaaclab.app import AppLauncher
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", help="IP or hostname of the OpenPI policy server")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--num-rollouts", type=int, default=50)
+    parser.add_argument("--horizon", type=int, default=250)
+    parser.add_argument("--replan-steps", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=5)
+    parser.add_argument("--prompt", default=DEFAULT_PROMPT)
+    parser.add_argument("--checkpoint-label", default=None, help="Checkpoint identifier to record with the results")
+    parser.add_argument("--output-dir", type=Path, help="New result directory; never overwritten")
+    parser.add_argument("--save-video", action="store_true", help="Save each left ZED view at 20 fps")
+    parser.add_argument("--disable-fabric", action="store_true")
+    AppLauncher.add_app_launcher_args(parser)
+    args = parser.parse_args()
+    if not args.host or args.output_dir is None:
+        parser.error("--host and --output-dir are required")
+    if min(args.num_rollouts, args.horizon, args.replan_steps, args.port) <= 0 or not args.prompt.strip():
+        parser.error("Rollout count, horizon, replan steps and port must be positive; prompt must not be empty")
+    if args.output_dir.exists():
+        parser.error(f"Output directory already exists: {args.output_dir}")
+
+    from openpi_client import websocket_client_policy
+
+    client = websocket_client_policy.WebsocketClientPolicy(args.host, args.port)
+    metadata = client.get_server_metadata()
+    if metadata.get("interface") != INTERFACE:
+        raise ValueError(f"Expected server interface {INTERFACE!r}, got metadata {metadata!r}")
+
+    args.enable_cameras = True
+    app = AppLauncher(args).app
+    env = None
+    try:
+        import gymnasium as gym
+        import isaaclab_tasks  # noqa: F401
+        from isaaclab_tasks.utils import parse_env_cfg
+
+        env_cfg = parse_env_cfg("Bar", device=args.device, num_envs=1, use_fabric=not args.disable_fabric)
+        env_cfg.observations.policy.concatenate_terms = False
+        env_cfg.terminations.time_out = None
+        env_cfg.recorders = None
+        success_term = env_cfg.terminations.success
+        if success_term is None:
+            raise ValueError("The Bar environment does not define a success condition")
+        env_cfg.terminations.success = None
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        env = gym.make("Bar", cfg=env_cfg).unwrapped
+        env.seed(args.seed)
+        args.output_dir.mkdir(parents=True, exist_ok=False)
+        config = {
+            "task": "Bar", "seed": args.seed, "host": args.host, "port": args.port,
+            "requested_rollouts": args.num_rollouts, "horizon": args.horizon,
+            "replan_steps": args.replan_steps, "prompt": args.prompt, "server_metadata": metadata,
+            "checkpoint_label": args.checkpoint_label,
+            "success_condition": "Bar environment success term, one successful step",
+        }
+        (args.output_dir / "config.json").write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
+        records = []
+        with torch.inference_mode():
+            for index in range(args.num_rollouts):
+                if not app.is_running():
+                    LOGGER.warning("Isaac Sim stopped before rollout %d", index)
+                    break
+                video = args.output_dir / f"rollout_{index:03d}.mp4" if args.save_video else None
+                result = rollout(env, client, success_term, horizon=args.horizon,
+                                 replan_steps=args.replan_steps, prompt=args.prompt, video_path=video)
+                records.append({"rollout": index, **result})
+                with (args.output_dir / "trials.jsonl").open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(records[-1], ensure_ascii=False) + "\n")
+                successes = sum(record["success"] for record in records)
+                summary = {"completed": len(records), "successes": successes,
+                           "success_rate": successes / len(records), "requested": args.num_rollouts}
+                (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+                LOGGER.info("Rollout %d: %s; success rate %d/%d", index, result["reason"], successes, len(records))
+    finally:
+        if env is not None:
+            env.close()
+        app.close()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    main()
