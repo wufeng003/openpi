@@ -19,6 +19,7 @@ import openpi.models.pi0_fast as pi0_fast
 import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
+import openpi.policies.isaaclab_bar_policy as isaaclab_bar_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
@@ -275,6 +276,32 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
             data_transforms=data_transforms,
             model_transforms=model_transforms,
             action_sequence_keys=self.action_sequence_keys,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotIsaacLabBarDataConfig(DataConfigFactory):
+    """Read dual-arm Bar demonstrations converted by the Isaac Lab example."""
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack = _transforms.Group(
+            inputs=[_transforms.RepackTransform({
+                "zed_left": "zed_left",
+                "zed_right": "zed_right",
+                "state": "state",
+                "actions": "actions",
+                "prompt": "prompt",
+            })]
+        )
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack,
+            data_transforms=_transforms.Group(
+                inputs=[isaaclab_bar_policy.IsaacLabBarInputs()],
+                outputs=[isaaclab_bar_policy.IsaacLabBarOutputs()],
+            ),
+            model_transforms=ModelTransformFactory()(model_config),
         )
 
 
@@ -558,6 +585,23 @@ class TrainConfig:
 
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
+    TrainConfig(
+        name="pi05_isaaclab_bar_lora",
+        model=pi0_config.Pi0Config(
+            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+        ),
+        data=LeRobotIsaacLabBarDataConfig(
+            repo_id="local/isaaclab_bar", base_config=DataConfig(prompt_from_task=True)
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+        ).get_freeze_filter(),
+        ema_decay=None,
+        batch_size=8,
+        wandb_enabled=False,
+        policy_metadata={"interface": "isaaclab_bar_v1"},
+    ),
     #
     # Inference Aloha configs.
     #
