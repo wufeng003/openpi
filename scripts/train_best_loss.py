@@ -16,7 +16,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp
+from plot_loss import LossHistory
 import tqdm_loggable.auto as tqdm
+import train as original_train
 import wandb
 
 import openpi.shared.array_typing as at
@@ -26,8 +28,6 @@ import openpi.training.config as config_lib
 import openpi.training.data_loader as data_loader_lib
 import openpi.training.sharding as sharding
 import openpi.training.utils as training_utils
-import train as original_train
-
 
 CHECKPOINT_INTERVAL = 5000
 LOSS_WINDOW = 100
@@ -172,6 +172,7 @@ def main(config):
     )
 
     start = int(state.step)
+    loss_history = LossHistory(Path(manager.directory), restored_step=start)
     pbar = tqdm.tqdm(range(start, config.num_train_steps), initial=start, total=config.num_train_steps)
     infos = []
     losses = []
@@ -186,18 +187,22 @@ def main(config):
             pbar.write(f"Step {completed}: " + ", ".join(f"{key}={value:.4f}" for key, value in reduced.items()))
             wandb.log(reduced, step=completed)
             infos = []
-        if completed % LOSS_WINDOW == 0:
+        window_boundary = completed % LOSS_WINDOW == 0
+        if window_boundary or completed == config.num_train_steps:
             mean_loss = float(np.mean(jax.device_get(losses), dtype=np.float64))
             if not math.isfinite(mean_loss):
                 raise ValueError(f"Step {completed} has non-finite mean training loss {mean_loss}.")
-            new_best = len(losses) == LOSS_WINDOW and mean_loss < best_loss
+            loss_history.record(completed, mean_loss)
             logging.info("Step %d: mean training loss %.6f over %d steps", completed, mean_loss, len(losses))
-            if new_best or completed % CHECKPOINT_INTERVAL == 0:
-                best_loss = save_and_retain(manager, state, data_loader, completed, mean_loss, len(losses))
+            if window_boundary:
+                new_best = len(losses) == LOSS_WINDOW and mean_loss < best_loss
+                if new_best or completed % CHECKPOINT_INTERVAL == 0:
+                    best_loss = save_and_retain(manager, state, data_loader, completed, mean_loss, len(losses))
             losses.clear()
         if completed < config.num_train_steps:
             batch = next(data_iter)
     manager.wait_until_finished()
+    loss_history.save_plot()
 
 
 if __name__ == "__main__":

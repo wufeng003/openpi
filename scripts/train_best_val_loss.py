@@ -15,6 +15,7 @@ import jax.numpy as jnp
 from lerobot.common.datasets.lerobot_dataset import LeRobotDatasetMetadata
 import numpy as np
 import orbax.checkpoint as ocp
+from plot_loss import LossHistory
 import torch
 import tqdm_loggable.auto as tqdm
 import train as original_train
@@ -223,14 +224,17 @@ def train(config, manager, train_dataset, val_dataset, val_indices, data_config)
     )
 
     start = int(state.step)
+    loss_history = LossHistory(Path(manager.directory), restored_step=start)
     train_iter = iter(train_loader)
     progress = tqdm.tqdm(range(start + 1, config.num_train_steps + 1), initial=start, total=config.num_train_steps)
     infos = []
+    train_losses = []
     for step in progress:
         batch = next(train_iter)
         with sharding.set_mesh(mesh):
             state, info = ptrain(train_rng, state, batch)
         infos.append(info)
+        train_losses.append(info["loss"])
         if step == start + 1 or step % config.log_interval == 0 or step == config.num_train_steps:
             summary = jax.device_get(jax.tree.map(jnp.mean, common_utils.stack_forest(infos)))
             if not math.isfinite(float(summary["loss"])):
@@ -239,15 +243,25 @@ def train(config, manager, train_dataset, val_dataset, val_indices, data_config)
             wandb.log(summary, step=step)
             infos.clear()
 
-        if step % VALIDATION_INTERVAL != 0:
+        validation_boundary = step % VALIDATION_INTERVAL == 0
+        if not validation_boundary and step != config.num_train_steps:
+            continue
+        mean_train_loss = float(np.mean(jax.device_get(train_losses), dtype=np.float64))
+        if not math.isfinite(mean_train_loss):
+            raise ValueError(f"Step {step} has non-finite mean training loss {mean_train_loss}.")
+        train_losses.clear()
+        if not validation_boundary:
+            loss_history.record(step, mean_train_loss)
             continue
         loss = evaluate(pvalidate, val_rng, state, val_batches, replicated)
         if not math.isfinite(loss):
             raise ValueError(f"Step {step} has non-finite validation loss {loss}.")
+        loss_history.record(step, mean_train_loss, validation_loss=loss)
         logging.info("Step %d: mean validation loss %.6f over %d samples", step, loss, len(val_batches))
         if loss < best_loss or step % CHECKPOINT_INTERVAL == 0:
             best_step, best_loss = save_checkpoint(manager, state, data_config, step, loss)
         wandb.log({"validation_loss": loss, "best_validation_loss": best_loss, "best_step": best_step}, step=step)
+    loss_history.save_plot()
     logging.info("Training ended at step %d. Best validation checkpoint: %s", int(state.step), best_step)
 
 
