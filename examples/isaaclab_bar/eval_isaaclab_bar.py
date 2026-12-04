@@ -3,16 +3,23 @@
 
 """Evaluate an OpenPI Bar policy through Isaac Lab and a policy server."""
 
+from __future__ import annotations
+
 import argparse
+from collections.abc import Callable
 import json
 import logging
+from pathlib import Path
 import random
 import time
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import imageio.v2 as imageio
 import numpy as np
 import torch
+
+if TYPE_CHECKING:
+    from openpi_client.base_policy import BasePolicy
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_PROMPT = "Pick up the bar and insert it into the slot"
@@ -112,11 +119,12 @@ def rollout(env, client, success_term, *, horizon: int, replan_steps: int, promp
     }
 
 
-def main() -> None:
+def main(*, temporal_ensemble: Callable[[BasePolicy], BasePolicy] | None = None) -> None:
     """Launch Isaac Lab and evaluate one policy server against the Bar task."""
     from isaaclab.app import AppLauncher
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    description = "Evaluate an OpenPI Bar policy using ACT-style temporal aggregation." if temporal_ensemble else __doc__
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--host", help="IP or hostname of the OpenPI policy server")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--num-rollouts", type=int, default=50)
@@ -134,15 +142,18 @@ def main() -> None:
         parser.error("--host and --output-dir are required")
     if min(args.num_rollouts, args.horizon, args.replan_steps, args.port) <= 0 or not args.prompt.strip():
         parser.error("Rollout count, horizon, replan steps and port must be positive; prompt must not be empty")
+    if temporal_ensemble is not None and args.replan_steps != 1:
+        parser.error("Temporal aggregation requires --replan-steps=1")
     if args.output_dir.exists():
         parser.error(f"Output directory already exists: {args.output_dir}")
 
     from openpi_client import websocket_client_policy
 
-    client = websocket_client_policy.WebsocketClientPolicy(args.host, args.port)
-    metadata = client.get_server_metadata()
+    server = websocket_client_policy.WebsocketClientPolicy(args.host, args.port)
+    metadata = server.get_server_metadata()
     if metadata.get("interface") != INTERFACE:
         raise ValueError(f"Expected server interface {INTERFACE!r}, got metadata {metadata!r}")
+    client = temporal_ensemble(server) if temporal_ensemble is not None else server
 
     args.enable_cameras = True
     app = AppLauncher(args).app
@@ -173,6 +184,8 @@ def main() -> None:
             "checkpoint_label": args.checkpoint_label,
             "success_condition": "Bar environment success term, one successful step",
         }
+        if temporal_ensemble is not None:
+            config["action_mode"] = "temporal_aggregation"
         (args.output_dir / "config.json").write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
         records = []
         with torch.inference_mode():
