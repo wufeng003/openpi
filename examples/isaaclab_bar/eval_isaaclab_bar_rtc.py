@@ -22,6 +22,7 @@ import numpy as np
 LOGGER = logging.getLogger(__name__)
 INTERFACE = "isaaclab_bar_v1"
 RTC_VERSION = 1
+DEFAULT_ATTENTION_FALLBACK = Path(__file__).resolve().parents[2] / "eval_results" / "attention_untracked"
 
 
 def _prefix_weights(horizon: int, delay: int, available: int) -> np.ndarray:
@@ -153,12 +154,14 @@ class RTCPolicy:
 
         from openpi.models.model import Observation
 
+        context = request.get("_attention_context")
+        capture_attention = self.policy._should_capture_attention(context)  # noqa: SLF001
         rng = jax.random.key(request["sample_seed"])
         inputs = self.policy._input_transform(dict(request["observation"]))  # noqa: SLF001
         obs = Observation.from_dict(jax.tree.map(lambda item: jnp.asarray(item)[None, ...], inputs))
         old_actions = request.get("rtc_prefix")
         if old_actions is None:
-            if self.policy._attention_recorder is not None:  # noqa: SLF001
+            if capture_attention:
                 normalized, attention = self.policy._sample_actions_with_attention(rng, obs)  # noqa: SLF001
             else:
                 normalized = self.policy._sample_actions(rng, obs)  # noqa: SLF001
@@ -176,18 +179,24 @@ class RTCPolicy:
             target = np.zeros((1, self.horizon, self.action_dim), dtype=np.float32)
             target[0, : len(old_actions)] = old_actions
             weights = _prefix_weights(self.horizon, delay, len(old_actions))[None, :, None]
-            if self.policy._attention_recorder is not None:  # noqa: SLF001
+            if capture_attention:
                 normalized, attention = self.sample_rtc_with_attention(
                     rng, obs, jnp.asarray(target), jnp.asarray(weights), self.guidance
                 )
             else:
                 normalized = self.sample_rtc(rng, obs, jnp.asarray(target), jnp.asarray(weights), self.guidance)
-        if self.policy._attention_recorder is not None:  # noqa: SLF001
-            self.policy._attention_recorder.save(obs, attention, context=request.get("_attention_context"))  # noqa: SLF001
+        attention_files = None
+        if capture_attention:
+            return_files = isinstance(context, dict) and context.get("return_files") is True
+            attention_files = self.policy._attention_recorder.save(  # noqa: SLF001
+                obs, attention, context=context, return_files=return_files
+            )
         actions = np.asarray(normalized[0])
         response = self.policy._output_transform(  # noqa: SLF001
             {"state": np.asarray(inputs["state"]), "actions": actions}
         )
+        if attention_files is not None:
+            response["_attention_files"] = attention_files
         return dict(response, rtc_model_actions=actions)
 
 
@@ -196,9 +205,11 @@ def _serve(argv: list[str]) -> None:
     parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--port", type=int, default=8001)
     parser.add_argument("--max-guidance", type=float, default=5.0)
-    parser.add_argument(
-        "--attention-dir", type=Path, help="Parent directory for attention images from every prediction"
+    attention_options = parser.add_mutually_exclusive_group()
+    attention_options.add_argument(
+        "--attention-dir", type=Path, help="Fallback directory for clients that do not receive attention files"
     )
+    attention_options.add_argument("--no-attention", action="store_true", help="Disable attention recording")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535 or not math.isfinite(args.max_guidance) or args.max_guidance <= 0:
         parser.error("Expected a valid port and a positive finite --max-guidance.")
@@ -211,9 +222,11 @@ def _serve(argv: list[str]) -> None:
 
     config = get_config("pi05_isaaclab_bar_lora")
     policy = create_trained_policy(config, args.checkpoint)
-    if args.attention_dir is not None:
-        policy.enable_bar_attention(str(args.attention_dir))
-        LOGGER.info("Saving every prediction's attention to %s", args.attention_dir)
+    if not args.no_attention:
+        fallback = args.attention_dir or DEFAULT_ATTENTION_FALLBACK
+        policy.enable_bar_attention(str(fallback))
+        LOGGER.info("Attention capture is available; request it in the evaluation client")
+        LOGGER.info("Fallback for clients without evaluation output: %s", fallback)
     rtc = RTCPolicy(policy, config.model.action_horizon, config.model.action_dim, args.max_guidance)
     WebsocketPolicyServer(rtc, host="127.0.0.1", port=args.port, metadata=rtc.metadata).serve_forever()
 
@@ -235,8 +248,11 @@ class PendingPlan:
     switch_at: int
 
 
-def _request_plan(connection, request: dict, origin: int, horizon: int, action_dim: int) -> ActionPlan:
+def _request_plan(
+    connection, request: dict, origin: int, horizon: int, action_dim: int, attention_output_dir: Path | None = None
+) -> ActionPlan:
     from eval_isaaclab_bar import _check_action_chunk
+    from eval_isaaclab_bar import _save_attention_files
     from openpi_client import msgpack_numpy
 
     connection.send(msgpack_numpy.packb(request))
@@ -248,6 +264,8 @@ def _request_plan(connection, request: dict, origin: int, horizon: int, action_d
     normalized = np.asarray(result["rtc_model_actions"], dtype=np.float32)
     if len(actions) != horizon or normalized.shape != (horizon, action_dim) or not np.isfinite(normalized).all():
         raise ValueError("RTC server returned an invalid action chunk.")
+    if attention_output_dir is not None:
+        _save_attention_files(attention_output_dir, request["_attention_context"], result.get("_attention_files"))
     return ActionPlan(origin, actions, normalized)
 
 
@@ -263,6 +281,7 @@ def _rollout(
     dt = float(env.step_dt)
     seeds = np.random.default_rng(np.random.SeedSequence([args.seed, index]))
     prediction_number = 0
+    attention_enabled = args.save_attention
 
     def submit(step: int, prefix: np.ndarray | None = None, delay: int = 0) -> Future[ActionPlan]:
         nonlocal prediction_number
@@ -278,10 +297,14 @@ def _rollout(
                 "rollout": index + 1,
                 "prediction": prediction_number,
                 "simulation_step": step,
+                "capture_attention": attention_enabled,
             },
         }
         if prefix is not None:
             request.update(rtc_prefix=prefix, rtc_delay=delay)
+        if attention_enabled:
+            request["_attention_context"]["return_files"] = True
+            return executor.submit(_request_plan, connection, request, step, horizon, action_dim, args.output_dir)
         return executor.submit(_request_plan, connection, request, step, horizon, action_dim)
 
     started = time.monotonic()
@@ -360,8 +383,8 @@ def _rollout(
 
 def _evaluate(argv: list[str]) -> None:
     from eval_isaaclab_bar import DEFAULT_PROMPT
+    from eval_isaaclab_bar import _archive_rollout
     from eval_isaaclab_bar import _check_attention_server
-    from eval_isaaclab_bar import _classify_video
     from eval_isaaclab_bar import _new_attention_run_id
     from eval_isaaclab_bar import _prepare_video_directories
     from isaaclab.app import AppLauncher
@@ -377,6 +400,7 @@ def _evaluate(argv: list[str]) -> None:
     parser.add_argument("--checkpoint-label", default=None)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--save-video", action="store_true")
+    parser.add_argument("--save-attention", action="store_true", help="Save attention images beside each rollout video")
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args(argv)
     if args.output_dir is None:
@@ -404,9 +428,10 @@ def _evaluate(argv: list[str]) -> None:
         metadata = msgpack_numpy.unpackb(connection.recv(timeout=10))
         if metadata.get("interface") != INTERFACE or metadata.get("rtc_version") != RTC_VERSION:
             raise ValueError(f"Expected the Bar RTC server at {uri}; got {metadata!r}.")
-        _check_attention_server(metadata)
-        if metadata.get("bar_attention_recording"):
-            LOGGER.info("Attention evaluation folder: %s", attention_run_id)
+        _check_attention_server(metadata, requested=args.save_attention)
+        attention_enabled = args.save_attention
+        if attention_enabled:
+            LOGGER.info("Attention images will be saved beside the classified rollout videos")
         if args.replan_steps + args.rtc_delay_steps > metadata["action_horizon"]:
             parser.error("--replan-steps + --rtc-delay-steps must fit within the model's action horizon.")
 
@@ -433,7 +458,7 @@ def _evaluate(argv: list[str]) -> None:
             env = gym.make("Bar", cfg=cfg).unwrapped
             env.seed(args.seed)
             args.output_dir.mkdir(parents=True)
-            if args.save_video:
+            if args.save_video or attention_enabled:
                 _prepare_video_directories(args.output_dir)
             run_config = dict(
                 vars(args),
@@ -462,6 +487,14 @@ def _evaluate(argv: list[str]) -> None:
                     log.write(json.dumps(result) + "\n")
                     log.flush()
                     if result["reason"] == "stopped":
+                        video = args.output_dir / f"rollout_{index:03d}.mp4"
+                        _archive_rollout(
+                            args.output_dir,
+                            index,
+                            success=None,
+                            save_video=args.save_video and video.is_file(),
+                            save_attention=attention_enabled,
+                        )
                         break
                     successes += int(result["success"])
                     summary = {
@@ -471,9 +504,13 @@ def _evaluate(argv: list[str]) -> None:
                         "requested": args.num_rollouts,
                     }
                     (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-                    if args.save_video:
-                        video = args.output_dir / f"rollout_{index:03d}.mp4"
-                        _classify_video(video, success=result["success"])
+                    _archive_rollout(
+                        args.output_dir,
+                        index,
+                        success=result["success"],
+                        save_video=args.save_video,
+                        save_attention=attention_enabled,
+                    )
                     LOGGER.info(
                         "Rollout %d: %s; successes %d/%d, RTC handoffs %d, chunk waits %d",
                         index,

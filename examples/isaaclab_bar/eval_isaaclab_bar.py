@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+import contextlib
 import json
 import logging
 from pathlib import Path
@@ -32,9 +33,11 @@ def _new_attention_run_id() -> str:
     return f"evaluation_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:12]}"
 
 
-def _check_attention_server(metadata: dict) -> None:
-    if metadata.get("bar_attention_recording") and metadata.get("bar_attention_layout_version") != 2:
-        raise ValueError("Attention server uses the old output layout; restart it to enable rollout grouping")
+def _check_attention_server(metadata: dict, *, requested: bool = False) -> None:
+    if metadata.get("bar_attention_recording") and metadata.get("bar_attention_layout_version") != 4:
+        raise ValueError("Attention server uses the old output layout; restart it to use --save-attention")
+    if requested and not metadata.get("bar_attention_recording"):
+        raise ValueError("--save-attention requires a policy server with attention capture enabled")
 
 
 def _prepare_video_directories(output_dir: Path) -> None:
@@ -43,15 +46,70 @@ def _prepare_video_directories(output_dir: Path) -> None:
         (output_dir / name).mkdir()
 
 
-def _classify_video(video_path: Path, *, success: bool) -> None:
-    """Move a completed rollout video after its result has been recorded."""
-    destination = video_path.parent / ("成功" if success else "失败") / video_path.name
+def _save_attention_files(output_dir: Path, context: dict, files) -> None:
+    """Save one prediction to the evaluation's temporary rollout folder."""
+    names = {"left.png", "right.png", "attention.npz", "attention.json"}
+    if not isinstance(files, dict) or set(files) != names or not all(isinstance(data, bytes) for data in files.values()):
+        raise ValueError("The attention server did not return the four expected files")
+    report = json.loads(files["attention.json"])
+    expected = (context["run_id"], context["rollout"], context["prediction"], context["simulation_step"])
+    actual = (
+        report.get("evaluation_id"),
+        report.get("rollout_one_based"),
+        report.get("prediction_one_based"),
+        report.get("simulation_step_zero_based"),
+    )
+    if actual != expected:
+        raise ValueError(f"Attention files do not match the prediction: expected {expected}, got {actual}")
+    video_stem = f"rollout_{context['rollout'] - 1:03d}"
+    prediction_dir = (
+        output_dir / ".attention_pending" / f"{video_stem}_热力图" / f"{video_stem}_prediction_{context['prediction']:04d}"
+    )
+    prediction_dir.mkdir(parents=True, exist_ok=False)
+    for name in sorted(names):
+        (prediction_dir / name).write_bytes(files[name])
+
+
+def _archive_rollout(
+    output_dir: Path, rollout_index: int, *, success: bool | None, save_video: bool, save_attention: bool
+) -> Path | None:
+    """Place one rollout's video and attention together without overwriting results."""
+    if not save_video and not save_attention:
+        return None
+    stem = f"rollout_{rollout_index:03d}"
+    parent = output_dir if success is None else output_dir / ("成功" if success else "失败")
+    directory = parent / stem
+    sources = []
+    if save_video:
+        video = output_dir / f"{stem}.mp4"
+        if not video.is_file():
+            raise FileNotFoundError(f"Rollout video not found: {video}")
+        sources.append(video)
+    if save_attention:
+        attention = output_dir / ".attention_pending" / f"{stem}_热力图"
+        if not attention.is_dir():
+            raise FileNotFoundError(f"Attention files not found: {attention}")
+        sources.append(attention)
+    directory.mkdir(exist_ok=False)
+    moved = []
     try:
-        if destination.exists() or destination.is_symlink():
-            raise FileExistsError(f"Video already exists: {destination}")
-        video_path.rename(destination)
+        for source in sources:
+            destination = directory / source.name
+            source.rename(destination)
+            moved.append((destination, source))
     except OSError:
-        LOGGER.exception("Could not classify video %s; check the output directory", video_path)
+        for destination, source in reversed(moved):
+            try:
+                destination.rename(source)
+            except OSError:
+                LOGGER.exception("Could not restore %s to %s", destination, source)
+        with contextlib.suppress(OSError):
+            directory.rmdir()
+        raise
+    if save_attention:
+        with contextlib.suppress(OSError):
+            (output_dir / ".attention_pending").rmdir()
+    return directory
 
 
 def _numpy(value):
@@ -104,11 +162,13 @@ def _check_action_chunk(result: dict, replan_steps: int) -> np.ndarray:
 
 def rollout(
     env, client, success_term, *, horizon: int, replan_steps: int, prompt: str, video_path=None,
-    attention_run_id: str | None = None, rollout_index: int | None = None,
+    attention_run_id: str | None = None, rollout_index: int | None = None, attention_output_dir: Path | None = None,
 ) -> dict:
     """Run one closed-loop episode with the Bar success condition."""
     if (attention_run_id is None) != (rollout_index is None):
         raise ValueError("attention_run_id and rollout_index must be provided together")
+    if attention_output_dir is not None and attention_run_id is None:
+        raise ValueError("Saving attention beside videos requires an evaluation and rollout number")
     obs, _ = env.reset()
     client.reset()
     actions = None
@@ -131,8 +191,14 @@ def rollout(
                         "rollout": rollout_index + 1,
                         "prediction": inferences + 1,
                         "simulation_step": frames,
+                        "capture_attention": attention_output_dir is not None,
                     }
-                actions = _check_action_chunk(client.infer(request), replan_steps)
+                    if attention_output_dir is not None:
+                        request["_attention_context"]["return_files"] = True
+                result = client.infer(request)
+                actions = _check_action_chunk(result, replan_steps)
+                if attention_output_dir is not None:
+                    _save_attention_files(attention_output_dir, request["_attention_context"], result.get("_attention_files"))
                 action_index = 0
                 inferences += 1
             command = torch.as_tensor(actions[action_index].copy(), dtype=torch.float32, device=env.device).unsqueeze(0)
@@ -175,6 +241,7 @@ def main(*, temporal_ensemble: Callable[[BasePolicy], BasePolicy] | None = None)
     parser.add_argument("--checkpoint-label", default=None, help="Checkpoint identifier to record with the results")
     parser.add_argument("--output-dir", type=Path, help="New result directory; never overwritten")
     parser.add_argument("--save-video", action="store_true", help="Save each left ZED view at 20 fps")
+    parser.add_argument("--save-attention", action="store_true", help="Save attention images beside each rollout video")
     parser.add_argument("--disable-fabric", action="store_true")
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
@@ -193,11 +260,12 @@ def main(*, temporal_ensemble: Callable[[BasePolicy], BasePolicy] | None = None)
     metadata = server.get_server_metadata()
     if metadata.get("interface") != INTERFACE:
         raise ValueError(f"Expected server interface {INTERFACE!r}, got metadata {metadata!r}")
-    _check_attention_server(metadata)
+    _check_attention_server(metadata, requested=args.save_attention)
+    attention_enabled = args.save_attention
     client = temporal_ensemble(server) if temporal_ensemble is not None else server
     attention_run_id = _new_attention_run_id()
-    if metadata.get("bar_attention_recording"):
-        LOGGER.info("Attention evaluation folder: %s", attention_run_id)
+    if attention_enabled:
+        LOGGER.info("Attention images will be saved beside the classified rollout videos")
 
     args.enable_cameras = True
     app = AppLauncher(args).app
@@ -221,7 +289,7 @@ def main(*, temporal_ensemble: Callable[[BasePolicy], BasePolicy] | None = None)
         env = gym.make("Bar", cfg=env_cfg).unwrapped
         env.seed(args.seed)
         args.output_dir.mkdir(parents=True, exist_ok=False)
-        if args.save_video:
+        if args.save_video or attention_enabled:
             _prepare_video_directories(args.output_dir)
         config = {
             "task": "Bar", "seed": args.seed, "host": args.host, "port": args.port,
@@ -229,6 +297,8 @@ def main(*, temporal_ensemble: Callable[[BasePolicy], BasePolicy] | None = None)
             "replan_steps": args.replan_steps, "prompt": args.prompt, "server_metadata": metadata,
             "checkpoint_label": args.checkpoint_label,
             "attention_run_id": attention_run_id,
+            "save_video": args.save_video,
+            "save_attention": args.save_attention,
             "success_condition": "Bar environment success term, one successful step",
         }
         if temporal_ensemble is not None:
@@ -243,7 +313,8 @@ def main(*, temporal_ensemble: Callable[[BasePolicy], BasePolicy] | None = None)
                 video = args.output_dir / f"rollout_{index:03d}.mp4" if args.save_video else None
                 result = rollout(env, client, success_term, horizon=args.horizon,
                                  replan_steps=args.replan_steps, prompt=args.prompt, video_path=video,
-                                 attention_run_id=attention_run_id, rollout_index=index)
+                                 attention_run_id=attention_run_id, rollout_index=index,
+                                 attention_output_dir=args.output_dir if attention_enabled else None)
                 records.append({"rollout": index, **result})
                 with (args.output_dir / "trials.jsonl").open("a", encoding="utf-8") as f:
                     f.write(json.dumps(records[-1], ensure_ascii=False) + "\n")
@@ -251,8 +322,10 @@ def main(*, temporal_ensemble: Callable[[BasePolicy], BasePolicy] | None = None)
                 summary = {"completed": len(records), "successes": successes,
                            "success_rate": successes / len(records), "requested": args.num_rollouts}
                 (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-                if video is not None:
-                    _classify_video(video, success=result["success"])
+                _archive_rollout(
+                    args.output_dir, index, success=result["success"],
+                    save_video=video is not None, save_attention=attention_enabled,
+                )
                 LOGGER.info("Rollout %d: %s; success rate %d/%d", index, result["reason"], successes, len(records))
     finally:
         if env is not None:
