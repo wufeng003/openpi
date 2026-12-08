@@ -54,6 +54,7 @@ class Policy(BasePolicy):
         self._metadata = metadata or {}
         self._is_pytorch_model = is_pytorch
         self._pytorch_device = pytorch_device
+        self._attention_recorder = None
 
         if self._is_pytorch_model:
             self._model = self._model.to(pytorch_device)
@@ -64,10 +65,28 @@ class Policy(BasePolicy):
             self._sample_actions = nnx_utils.module_jit(model.sample_actions)
             self._rng = rng or jax.random.key(0)
 
+    def enable_bar_attention(self, directory: str) -> None:
+        """Record the last-layer, tenth-step attention of each JAX Pi0.5 Bar prediction."""
+        from openpi.models.pi0 import Pi0
+        from openpi.policies.attention_recorder import BarAttentionRecorder
+
+        if self._is_pytorch_model or not isinstance(self._model, Pi0) or not self._model.pi05:
+            raise ValueError("Attention recording requires the JAX Pi0.5 Bar model")
+        if self._metadata.get("interface") != "isaaclab_bar_v1":
+            raise ValueError("Attention recording currently supports the Isaac Lab Bar interface only")
+        if self._model.PaliGemma.llm.module.configs[0].depth != 18 or self._model.action_horizon < 5:
+            raise ValueError("Attention recording requires 18 layers and an action horizon of at least 5")
+        if self._sample_kwargs.get("num_steps", 10) != 10:
+            raise ValueError("Attention recording requires exactly 10 denoising steps")
+        self._sample_actions_with_attention = nnx_utils.module_jit(self._model.sample_actions_with_attention)
+        self._attention_recorder = BarAttentionRecorder(directory)
+        self._metadata = {**self._metadata, "bar_attention_recording": True, "bar_attention_layout_version": 2}
+
     @override
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
-        inputs = jax.tree.map(lambda x: x, obs)
+        attention_context = obs.get("_attention_context")
+        inputs = jax.tree.map(lambda x: x, {key: value for key, value in obs.items() if key != "_attention_context"})
         inputs = self._input_transform(inputs)
         if not self._is_pytorch_model:
             # Make a batch and convert to jax.Array.
@@ -89,11 +108,20 @@ class Policy(BasePolicy):
 
         observation = _model.Observation.from_dict(inputs)
         start_time = time.monotonic()
+        if self._attention_recorder is not None:
+            sample_kwargs.pop("num_steps", None)  # The diagnostic sampler always runs exactly ten steps.
+            actions, attention = self._sample_actions_with_attention(
+                sample_rng_or_pytorch_device, observation, **sample_kwargs
+            )
+        else:
+            actions = self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs)
         outputs = {
             "state": inputs["state"],
-            "actions": self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs),
+            "actions": actions,
         }
         model_time = time.monotonic() - start_time
+        if self._attention_recorder is not None:
+            self._attention_recorder.save(observation, attention, context=attention_context)
         if self._is_pytorch_model:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)
         else:

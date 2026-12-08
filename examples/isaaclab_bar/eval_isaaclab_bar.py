@@ -13,6 +13,7 @@ from pathlib import Path
 import random
 import time
 from typing import TYPE_CHECKING
+import uuid
 
 import imageio.v2 as imageio
 import numpy as np
@@ -24,6 +25,16 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 DEFAULT_PROMPT = "Pick up the bar and insert it into the slot"
 INTERFACE = "isaaclab_bar_v1"
+
+
+def _new_attention_run_id() -> str:
+    """Give each evaluation a unique, readable attention-output directory."""
+    return f"evaluation_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:12]}"
+
+
+def _check_attention_server(metadata: dict) -> None:
+    if metadata.get("bar_attention_recording") and metadata.get("bar_attention_layout_version") != 2:
+        raise ValueError("Attention server uses the old output layout; restart it to enable rollout grouping")
 
 
 def _prepare_video_directories(output_dir: Path) -> None:
@@ -91,8 +102,13 @@ def _check_action_chunk(result: dict, replan_steps: int) -> np.ndarray:
     return actions
 
 
-def rollout(env, client, success_term, *, horizon: int, replan_steps: int, prompt: str, video_path=None) -> dict:
+def rollout(
+    env, client, success_term, *, horizon: int, replan_steps: int, prompt: str, video_path=None,
+    attention_run_id: str | None = None, rollout_index: int | None = None,
+) -> dict:
     """Run one closed-loop episode with the Bar success condition."""
+    if (attention_run_id is None) != (rollout_index is None):
+        raise ValueError("attention_run_id and rollout_index must be provided together")
     obs, _ = env.reset()
     client.reset()
     actions = None
@@ -109,6 +125,13 @@ def rollout(env, client, success_term, *, horizon: int, replan_steps: int, promp
             if writer is not None:
                 writer.append_data(request["zed_left"])
             if actions is None or action_index >= replan_steps:
+                if attention_run_id is not None:
+                    request["_attention_context"] = {
+                        "run_id": attention_run_id,
+                        "rollout": rollout_index + 1,
+                        "prediction": inferences + 1,
+                        "simulation_step": frames,
+                    }
                 actions = _check_action_chunk(client.infer(request), replan_steps)
                 action_index = 0
                 inferences += 1
@@ -170,7 +193,11 @@ def main(*, temporal_ensemble: Callable[[BasePolicy], BasePolicy] | None = None)
     metadata = server.get_server_metadata()
     if metadata.get("interface") != INTERFACE:
         raise ValueError(f"Expected server interface {INTERFACE!r}, got metadata {metadata!r}")
+    _check_attention_server(metadata)
     client = temporal_ensemble(server) if temporal_ensemble is not None else server
+    attention_run_id = _new_attention_run_id()
+    if metadata.get("bar_attention_recording"):
+        LOGGER.info("Attention evaluation folder: %s", attention_run_id)
 
     args.enable_cameras = True
     app = AppLauncher(args).app
@@ -201,6 +228,7 @@ def main(*, temporal_ensemble: Callable[[BasePolicy], BasePolicy] | None = None)
             "requested_rollouts": args.num_rollouts, "horizon": args.horizon,
             "replan_steps": args.replan_steps, "prompt": args.prompt, "server_metadata": metadata,
             "checkpoint_label": args.checkpoint_label,
+            "attention_run_id": attention_run_id,
             "success_condition": "Bar environment success term, one successful step",
         }
         if temporal_ensemble is not None:
@@ -214,7 +242,8 @@ def main(*, temporal_ensemble: Callable[[BasePolicy], BasePolicy] | None = None)
                     break
                 video = args.output_dir / f"rollout_{index:03d}.mp4" if args.save_video else None
                 result = rollout(env, client, success_term, horizon=args.horizon,
-                                 replan_steps=args.replan_steps, prompt=args.prompt, video_path=video)
+                                 replan_steps=args.replan_steps, prompt=args.prompt, video_path=video,
+                                 attention_run_id=attention_run_id, rollout_index=index)
                 records.append({"rollout": index, **result})
                 with (args.output_dir / "trials.jsonl").open("a", encoding="utf-8") as f:
                     f.write(json.dumps(records[-1], ensure_ascii=False) + "\n")

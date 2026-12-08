@@ -31,26 +31,44 @@ def _prefix_weights(horizon: int, delay: int, available: int) -> np.ndarray:
     return np.where(steps < available, taper * np.expm1(taper) / np.expm1(1.0), 0).astype(np.float32)
 
 
-def _guided_velocity(velocity, x, noise_time, prefix, weights, cap):
+def _guided_velocity(velocity, x, noise_time, prefix, weights, cap, *, capture_attention=False):
     """Guide the denoised endpoint toward prior actions using a VJP."""
     import jax
     import jax.numpy as jnp
 
     # OpenPI integrates from noise time 1 to clean time 0, opposite to the RTC paper.
     def denoise(value):
-        v = velocity(value).astype(jnp.float32)
+        result = velocity(value)
+        if capture_attention:
+            v, attention = result
+            v = v.astype(jnp.float32)
+            return value - noise_time * v, (v, attention)
+        v = result.astype(jnp.float32)
         return value - noise_time * v, v
 
-    endpoint, pullback, v = jax.vjp(jax.checkpoint(denoise), x, has_aux=True)
+    endpoint, pullback, auxiliary = jax.vjp(jax.checkpoint(denoise), x, has_aux=True)
+    if capture_attention:
+        v, attention = auxiliary
+    else:
+        v = auxiliary
     error = (prefix - endpoint) * weights
     (correction,) = pullback(error)
     signal_time = 1 - noise_time
     gain = (noise_time**2 + signal_time**2) / jnp.maximum(noise_time * signal_time, 1e-6)
-    return v - jnp.minimum(gain, cap) * correction
+    guided = v - jnp.minimum(gain, cap) * correction
+    return (guided, attention) if capture_attention else guided
 
 
 def _sample_rtc(model, rng, observation, prefix, weights, cap):
     """Run Pi0.5's flow matching sampler with inference-time prefix guidance."""
+    return _sample_rtc_impl(model, rng, observation, prefix, weights, cap, capture_attention=False)
+
+
+def _sample_rtc_with_attention(model, rng, observation, prefix, weights, cap):
+    return _sample_rtc_impl(model, rng, observation, prefix, weights, cap, capture_attention=True)
+
+
+def _sample_rtc_impl(model, rng, observation, prefix, weights, cap, *, capture_attention):
     import jax
     import jax.numpy as jnp
 
@@ -62,7 +80,7 @@ def _sample_rtc(model, rng, observation, prefix, weights, cap):
     positions = jnp.cumsum(valid, axis=1) - 1
     _, cache = model.PaliGemma.llm([tokens, None], mask=make_attn_mask(valid, autoregressive), positions=positions)
 
-    def step(index, noisy):
+    def step(index, noisy, *, capture=False):
         noise_time = 1.0 - index / 10.0
 
         def predict_velocity(value):
@@ -72,19 +90,41 @@ def _sample_rtc(model, rng, observation, prefix, weights, cap):
             prefix_mask = jnp.broadcast_to(valid[:, None, :], (value.shape[0], suffix.shape[1], tokens.shape[1]))
             attention = jnp.concatenate((prefix_mask, make_attn_mask(mask, ar_mask)), axis=-1)
             suffix_positions = jnp.sum(valid, axis=-1, keepdims=True) + jnp.cumsum(mask, axis=-1) - 1
-            (_, output), _ = model.PaliGemma.llm(
+            result = model.PaliGemma.llm(
                 [None, suffix],
                 mask=attention,
                 positions=suffix_positions,
                 kv_cache=cache,
                 adarms_cond=[None, condition],
+                method="with_attention" if capture else None,
             )
-            return model.action_out_proj(output[:, -model.action_horizon :])
+            (_, output), _ = result[:2]
+            velocity = model.action_out_proj(output[:, -model.action_horizon :])
+            return (velocity, result[2]) if capture else velocity
 
-        v = _guided_velocity(predict_velocity, noisy, noise_time, prefix, weights, cap)
-        return noisy - 0.1 * v
+        result = _guided_velocity(predict_velocity, noisy, noise_time, prefix, weights, cap, capture_attention=capture)
+        if capture:
+            v, attention = result
+            return noisy - 0.1 * v, attention
+        return noisy - 0.1 * result
 
-    return jax.lax.fori_loop(0, 10, step, jax.random.normal(rng, prefix.shape, dtype=jnp.float32))
+    noise = jax.random.normal(rng, prefix.shape, dtype=jnp.float32)
+    if capture_attention:
+        # Keep the same ten-iteration loop as the RTC sampler, recording only
+        # the final iteration rather than changing the preceding trajectory.
+        initial_attention = jnp.zeros((noise.shape[0], noise.shape[1], tokens.shape[1] + noise.shape[1]))
+
+        def recorded_step(index, carry):
+            noisy, previous_attention = carry
+            return jax.lax.cond(
+                index == 9,
+                lambda value: step(index, value, capture=True),
+                lambda value: (step(index, value), previous_attention),
+                noisy,
+            )
+
+        return jax.lax.fori_loop(0, 10, recorded_step, (noise, initial_attention))
+    return jax.lax.fori_loop(0, 10, step, noise)
 
 
 class RTCPolicy:
@@ -101,6 +141,8 @@ class RTCPolicy:
         self.guidance = np.float32(guidance)
         # The shared loader owns the model and transforms. RTC needs the actions before unnormalization.
         self.sample_rtc = module_jit(MethodType(_sample_rtc, policy._model))  # noqa: SLF001
+        if policy._attention_recorder is not None:  # noqa: SLF001
+            self.sample_rtc_with_attention = module_jit(MethodType(_sample_rtc_with_attention, policy._model))  # noqa: SLF001
         self.metadata = dict(
             policy.metadata, rtc_version=RTC_VERSION, action_horizon=horizon, model_action_dim=action_dim
         )
@@ -116,7 +158,10 @@ class RTCPolicy:
         obs = Observation.from_dict(jax.tree.map(lambda item: jnp.asarray(item)[None, ...], inputs))
         old_actions = request.get("rtc_prefix")
         if old_actions is None:
-            normalized = self.policy._sample_actions(rng, obs)  # noqa: SLF001
+            if self.policy._attention_recorder is not None:  # noqa: SLF001
+                normalized, attention = self.policy._sample_actions_with_attention(rng, obs)  # noqa: SLF001
+            else:
+                normalized = self.policy._sample_actions(rng, obs)  # noqa: SLF001
         else:
             old_actions = np.asarray(old_actions, dtype=np.float32)
             delay = request["rtc_delay"]
@@ -131,7 +176,14 @@ class RTCPolicy:
             target = np.zeros((1, self.horizon, self.action_dim), dtype=np.float32)
             target[0, : len(old_actions)] = old_actions
             weights = _prefix_weights(self.horizon, delay, len(old_actions))[None, :, None]
-            normalized = self.sample_rtc(rng, obs, jnp.asarray(target), jnp.asarray(weights), self.guidance)
+            if self.policy._attention_recorder is not None:  # noqa: SLF001
+                normalized, attention = self.sample_rtc_with_attention(
+                    rng, obs, jnp.asarray(target), jnp.asarray(weights), self.guidance
+                )
+            else:
+                normalized = self.sample_rtc(rng, obs, jnp.asarray(target), jnp.asarray(weights), self.guidance)
+        if self.policy._attention_recorder is not None:  # noqa: SLF001
+            self.policy._attention_recorder.save(obs, attention, context=request.get("_attention_context"))  # noqa: SLF001
         actions = np.asarray(normalized[0])
         response = self.policy._output_transform(  # noqa: SLF001
             {"state": np.asarray(inputs["state"]), "actions": actions}
@@ -144,6 +196,9 @@ def _serve(argv: list[str]) -> None:
     parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--port", type=int, default=8001)
     parser.add_argument("--max-guidance", type=float, default=5.0)
+    parser.add_argument(
+        "--attention-dir", type=Path, help="Parent directory for attention images from every prediction"
+    )
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535 or not math.isfinite(args.max_guidance) or args.max_guidance <= 0:
         parser.error("Expected a valid port and a positive finite --max-guidance.")
@@ -156,6 +211,9 @@ def _serve(argv: list[str]) -> None:
 
     config = get_config("pi05_isaaclab_bar_lora")
     policy = create_trained_policy(config, args.checkpoint)
+    if args.attention_dir is not None:
+        policy.enable_bar_attention(str(args.attention_dir))
+        LOGGER.info("Saving every prediction's attention to %s", args.attention_dir)
     rtc = RTCPolicy(policy, config.model.action_horizon, config.model.action_dim, args.max_guidance)
     WebsocketPolicyServer(rtc, host="127.0.0.1", port=args.port, metadata=rtc.metadata).serve_forever()
 
@@ -193,7 +251,9 @@ def _request_plan(connection, request: dict, origin: int, horizon: int, action_d
     return ActionPlan(origin, actions, normalized)
 
 
-def _rollout(env, app, connection, executor, success_term, args, metadata, index: int) -> dict:
+def _rollout(
+    env, app, connection, executor, success_term, args, metadata, index: int, *, attention_run_id: str
+) -> dict:
     from eval_isaaclab_bar import make_observation
     import imageio.v2 as imageio
     import torch
@@ -202,14 +262,23 @@ def _rollout(env, app, connection, executor, success_term, args, metadata, index
     horizon, action_dim = metadata["action_horizon"], metadata["model_action_dim"]
     dt = float(env.step_dt)
     seeds = np.random.default_rng(np.random.SeedSequence([args.seed, index]))
+    prediction_number = 0
 
     def submit(step: int, prefix: np.ndarray | None = None, delay: int = 0) -> Future[ActionPlan]:
+        nonlocal prediction_number
+        prediction_number += 1
         snapshot = make_observation(obs["policy"], args.prompt)
         request = {
             "observation": {
                 key: value.copy() if isinstance(value, np.ndarray) else value for key, value in snapshot.items()
             },
             "sample_seed": int(seeds.integers(0, 2**32, dtype=np.uint32)),
+            "_attention_context": {
+                "run_id": attention_run_id,
+                "rollout": index + 1,
+                "prediction": prediction_number,
+                "simulation_step": step,
+            },
         }
         if prefix is not None:
             request.update(rtc_prefix=prefix, rtc_delay=delay)
@@ -291,7 +360,9 @@ def _rollout(env, app, connection, executor, success_term, args, metadata, index
 
 def _evaluate(argv: list[str]) -> None:
     from eval_isaaclab_bar import DEFAULT_PROMPT
+    from eval_isaaclab_bar import _check_attention_server
     from eval_isaaclab_bar import _classify_video
+    from eval_isaaclab_bar import _new_attention_run_id
     from eval_isaaclab_bar import _prepare_video_directories
     from isaaclab.app import AppLauncher
 
@@ -324,6 +395,7 @@ def _evaluate(argv: list[str]) -> None:
     import torch
     from websockets.sync.client import connect
 
+    attention_run_id = _new_attention_run_id()
     uri = f"ws://127.0.0.1:{args.port}"
     with (
         ThreadPoolExecutor(max_workers=1) as executor,
@@ -332,6 +404,9 @@ def _evaluate(argv: list[str]) -> None:
         metadata = msgpack_numpy.unpackb(connection.recv(timeout=10))
         if metadata.get("interface") != INTERFACE or metadata.get("rtc_version") != RTC_VERSION:
             raise ValueError(f"Expected the Bar RTC server at {uri}; got {metadata!r}.")
+        _check_attention_server(metadata)
+        if metadata.get("bar_attention_recording"):
+            LOGGER.info("Attention evaluation folder: %s", attention_run_id)
         if args.replan_steps + args.rtc_delay_steps > metadata["action_horizon"]:
             parser.error("--replan-steps + --rtc-delay-steps must fit within the model's action horizon.")
 
@@ -361,7 +436,11 @@ def _evaluate(argv: list[str]) -> None:
             if args.save_video:
                 _prepare_video_directories(args.output_dir)
             run_config = dict(
-                vars(args), output_dir=str(args.output_dir), server_metadata=metadata, control_dt=env.step_dt
+                vars(args),
+                output_dir=str(args.output_dir),
+                server_metadata=metadata,
+                control_dt=env.step_dt,
+                attention_run_id=attention_run_id,
             )
             (args.output_dir / "config.json").write_text(json.dumps(run_config, indent=2) + "\n")
             successes = 0
@@ -369,7 +448,17 @@ def _evaluate(argv: list[str]) -> None:
                 for index in range(args.num_rollouts):
                     if not app.is_running():
                         break
-                    result = _rollout(env, app, connection, executor, success_term, args, metadata, index)
+                    result = _rollout(
+                        env,
+                        app,
+                        connection,
+                        executor,
+                        success_term,
+                        args,
+                        metadata,
+                        index,
+                        attention_run_id=attention_run_id,
+                    )
                     log.write(json.dumps(result) + "\n")
                     log.flush()
                     if result["reason"] == "stopped":

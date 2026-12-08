@@ -78,11 +78,20 @@ class BarEvaluationTest(unittest.TestCase):
             self.assertEqual(client.get_server_metadata()["interface"], evaluation.INTERFACE)
             env = Env()
             success = SimpleNamespace(func=lambda env: torch.tensor([len(env.steps) == 3]), params={})
-            result = evaluation.rollout(env, client, success, horizon=5, replan_steps=2, prompt="insert")
+            result = evaluation.rollout(
+                env, client, success, horizon=5, replan_steps=2, prompt="insert",
+                attention_run_id="evaluation_test", rollout_index=2,
+            )
             self.assertEqual((result["success"], result["steps"], result["inferences"]), (True, 3, 2))
             np.testing.assert_array_equal(np.stack(env.steps), actions[[0, 1, 0]])
             self.assertEqual(len(requests), 2)
             self.assertEqual(requests[0]["state"].shape, (32,))
+            assert requests[0]["_attention_context"] == {
+                "run_id": "evaluation_test", "rollout": 3, "prediction": 1, "simulation_step": 0,
+            }
+            assert requests[1]["_attention_context"] == {
+                "run_id": "evaluation_test", "rollout": 3, "prediction": 2, "simulation_step": 2,
+            }
         finally:
             server.shutdown()
             thread.join(timeout=5)

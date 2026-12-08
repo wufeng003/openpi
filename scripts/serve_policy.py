@@ -51,6 +51,9 @@ class Args:
     # Record the policy's behavior for debugging.
     record: bool = False
 
+    # Parent directory for per-prediction Pi0.5 Bar attention images and data.
+    attention_dir: str | None = None
+
     # Specifies how to load the policy. If not provided, the default policy for the environment will be used.
     policy: Checkpoint | Default = dataclasses.field(default_factory=Default)
 
@@ -98,6 +101,9 @@ def create_policy(args: Args) -> _policy.Policy:
 
 def main(args: Args) -> None:
     policy = create_policy(args)
+    if args.attention_dir is not None:
+        policy.enable_bar_attention(args.attention_dir)
+        logging.info("Saving every prediction's attention to %s", args.attention_dir)
     policy_metadata = policy.metadata
 
     # Record the policy's behavior.

@@ -222,6 +222,19 @@ class Pi0(_model.BaseModel):
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
     ) -> _model.Actions:
+        return self._sample_actions(rng, observation, num_steps=num_steps, noise=noise, capture_attention=False)
+
+    def sample_actions_with_attention(
+        self,
+        rng: at.KeyArrayLike,
+        observation: _model.Observation,
+        *,
+        noise: at.Float[at.Array, "b ah ad"] | None = None,
+    ):
+        """Sample normally and return last-layer attention at denoising step 10."""
+        return self._sample_actions(rng, observation, num_steps=10, noise=noise, capture_attention=True)
+
+    def _sample_actions(self, rng, observation, *, num_steps, noise, capture_attention):
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
@@ -236,7 +249,7 @@ class Pi0(_model.BaseModel):
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
 
-        def step(carry):
+        def step(carry, *, capture=False):
             x_t, time = carry
             suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
                 observation, x_t, jnp.broadcast_to(time, batch_size)
@@ -258,22 +271,38 @@ class Pi0(_model.BaseModel):
             # `positions` is shape (b, suffix_len) indicating the positions of the suffix tokens
             positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
 
-            (prefix_out, suffix_out), _ = self.PaliGemma.llm(
+            result = self.PaliGemma.llm(
                 [None, suffix_tokens],
                 mask=full_attn_mask,
                 positions=positions,
                 kv_cache=kv_cache,
                 adarms_cond=[None, adarms_cond],
+                method="with_attention" if capture else None,
             )
+            (prefix_out, suffix_out), _ = result[:2]
             assert prefix_out is None
             v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
-            return x_t + dt * v_t, time + dt
+            next_carry = (x_t + dt * v_t, time + dt)
+            if capture:
+                return next_carry, result[2]
+            return next_carry
 
         def cond(carry):
             x_t, time = carry
             # robust to floating-point error
             return time >= -dt / 2
+
+        if capture_attention:
+            # Run the first nine evaluations exactly as usual, then record the
+            # probabilities used by the tenth evaluation at t ~= 0.1.
+            def before_last(carry):
+                _, time = carry
+                return time >= -dt * 1.5
+
+            carry = jax.lax.while_loop(before_last, step, (noise, 1.0))
+            (x_0, _), attention = step(carry, capture=True)
+            return x_0, attention
 
         x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
         return x_0
