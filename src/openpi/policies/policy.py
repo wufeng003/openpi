@@ -80,7 +80,18 @@ class Policy(BasePolicy):
             raise ValueError("Attention recording requires exactly 10 denoising steps")
         self._sample_actions_with_attention = nnx_utils.module_jit(self._model.sample_actions_with_attention)
         self._attention_recorder = BarAttentionRecorder(directory)
-        self._metadata = {**self._metadata, "bar_attention_recording": True, "bar_attention_layout_version": 2}
+        self._metadata = {**self._metadata, "bar_attention_recording": True, "bar_attention_layout_version": 4}
+
+    def _should_capture_attention(self, context: dict | None) -> bool:
+        """Honor the client's explicit choice while retaining legacy recording behavior."""
+        if context is not None and not isinstance(context, dict):
+            raise ValueError("Attention context must be a dictionary")
+        requested = True if context is None else context.get("capture_attention", True)
+        if not isinstance(requested, bool):
+            raise ValueError("capture_attention must be a boolean")
+        if requested and self._attention_recorder is None and context is not None and "capture_attention" in context:
+            raise ValueError("Attention was requested, but the policy server has attention disabled")
+        return self._attention_recorder is not None and requested
 
     @override
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
@@ -108,7 +119,8 @@ class Policy(BasePolicy):
 
         observation = _model.Observation.from_dict(inputs)
         start_time = time.monotonic()
-        if self._attention_recorder is not None:
+        capture_attention = self._should_capture_attention(attention_context)
+        if capture_attention:
             sample_kwargs.pop("num_steps", None)  # The diagnostic sampler always runs exactly ten steps.
             actions, attention = self._sample_actions_with_attention(
                 sample_rng_or_pytorch_device, observation, **sample_kwargs
@@ -120,8 +132,12 @@ class Policy(BasePolicy):
             "actions": actions,
         }
         model_time = time.monotonic() - start_time
-        if self._attention_recorder is not None:
-            self._attention_recorder.save(observation, attention, context=attention_context)
+        attention_files = None
+        if capture_attention:
+            return_files = isinstance(attention_context, dict) and attention_context.get("return_files") is True
+            attention_files = self._attention_recorder.save(
+                observation, attention, context=attention_context, return_files=return_files
+            )
         if self._is_pytorch_model:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)
         else:
@@ -131,6 +147,8 @@ class Policy(BasePolicy):
         outputs["policy_timing"] = {
             "infer_ms": model_time * 1000,
         }
+        if attention_files is not None:
+            outputs["_attention_files"] = attention_files
         return outputs
 
     @property

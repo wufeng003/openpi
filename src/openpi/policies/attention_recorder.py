@@ -1,5 +1,6 @@
 """Save Pi0.5 Bar action-to-image attention for each prediction."""
 
+import io
 import json
 from pathlib import Path
 import re
@@ -32,7 +33,9 @@ def _overlay(image: np.ndarray, weights: np.ndarray, vmax: float) -> np.ndarray:
     return np.rint(0.5 * image + 0.5 * heat).astype(np.uint8)
 
 
-def _save_panels(path: Path, camera: str, image: np.ndarray, maps: list[np.ndarray], labels: list[str], vmax: float):
+def _save_panels(
+    path: Path | io.BytesIO, camera: str, image: np.ndarray, maps: list[np.ndarray], labels: list[str], vmax: float
+) -> None:
     height, width = image.shape[:2]
     header_height, label_height = 34, 26
     canvas = Image.new("RGB", (width * 4, header_height + label_height + height), "white")
@@ -43,7 +46,7 @@ def _save_panels(path: Path, camera: str, image: np.ndarray, maps: list[np.ndarr
     ):
         draw.text((index * width + 5, header_height + 4), label, fill="black", font=_font(14))
         canvas.paste(Image.fromarray(panel), (index * width, header_height + label_height))
-    canvas.save(path)
+    canvas.save(path, format="PNG")
 
 
 class BarAttentionRecorder:
@@ -51,14 +54,15 @@ class BarAttentionRecorder:
 
     def __init__(self, directory: str | Path):
         self.directory = Path(directory).expanduser()
-        # Existing runs are kept; individual prediction directories are created exclusively.
-        self.directory.mkdir(parents=True, exist_ok=True)
+        # Evaluation clients receive files directly; create a fallback directory only if needed.
+        if self.directory.exists() and not self.directory.is_dir():
+            raise NotADirectoryError(f"Attention fallback path is not a directory: {self.directory}")
         self._prediction = 0
         self._untracked_run_id = f"untracked_{uuid.uuid4().hex}"
         self._untracked_prediction = 0
 
-    def save(self, observation, attention, *, context: dict | None = None) -> None:
-        """Use the exact resized model input and complete attention distribution."""
+    def save(self, observation, attention, *, context: dict | None = None, return_files: bool = False):
+        """Save locally, or return the files for the evaluation client to save."""
         weights = np.asarray(attention, dtype=np.float32)
         if weights.ndim != 3 or weights.shape[0] != 1 or weights.shape[1] < 5:
             raise ValueError(f"Expected attention [1, at least 5 actions, source tokens], got {weights.shape}")
@@ -87,12 +91,14 @@ class BarAttentionRecorder:
         camera_maps = weights[:, : len(_CAMERAS) * tokens_per_camera].reshape(weights.shape[0], len(_CAMERAS), *grid)
         selected = (
             [camera_maps[0, 0], camera_maps[4, 0], camera_maps[:5, 0].mean(axis=0)],
-            [camera_maps[0, 1], camera_maps[-1, 1], camera_maps[:5, 1].mean(axis=0)],
+            [camera_maps[0, 1], camera_maps[4, 1], camera_maps[:5, 1].mean(axis=0)],
         )
         vmax = max(float(m.max()) for group in selected for m in group)
         if vmax <= 0:
             vmax = 1.0
 
+        if return_files and context is None:
+            raise ValueError("Returning attention files requires a rollout and prediction context")
         if context is None:
             run_id = self._untracked_run_id
             rollout_number = None
@@ -119,10 +125,15 @@ class BarAttentionRecorder:
             rollout_folder = f"rollout_{rollout_number:04d}"
             folder = f"{rollout_folder}_prediction_{prediction_number:04d}"
 
-        prediction_dir = self.directory / run_id / rollout_folder / folder
-        prediction_dir.mkdir(parents=True, exist_ok=False)
+        names = ("left.png", "right.png", "attention.npz")
+        if return_files:
+            destinations = {name: io.BytesIO() for name in names}
+        else:
+            prediction_dir = self.directory / run_id / rollout_folder / folder
+            prediction_dir.mkdir(parents=True, exist_ok=False)
+            destinations = {name: prediction_dir / name for name in names}
         _save_panels(
-            prediction_dir / "left.png",
+            destinations["left.png"],
             "zed_left",
             images[0],
             selected[0],
@@ -130,15 +141,15 @@ class BarAttentionRecorder:
             vmax,
         )
         _save_panels(
-            prediction_dir / "right.png",
+            destinations["right.png"],
             "zed_right",
             images[1],
             selected[1],
-            ["Original", "Action 1", f"Action {len(weights)} (last)", "Mean actions 1-5"],
+            ["Original", "Action 1", "Action 5", "Mean actions 1-5"],
             vmax,
         )
         np.savez_compressed(
-            prediction_dir / "attention.npz",
+            destinations["attention.npz"],
             weights=weights,
             images=np.stack(images),
             image_masks=np.asarray(valid),
@@ -165,7 +176,14 @@ class BarAttentionRecorder:
                 camera: float(camera_maps[0, i].sum()) for i, camera in enumerate(_CAMERAS)
             },
         }
-        (prediction_dir / "attention.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+        metadata_bytes = (json.dumps(metadata, indent=2) + "\n").encode("utf-8")
+        if return_files:
+            files = {name: destination.getvalue() for name, destination in destinations.items()}
+            files["attention.json"] = metadata_bytes
+        else:
+            (prediction_dir / "attention.json").write_bytes(metadata_bytes)
+            files = None
         self._prediction += 1
         if context is None:
             self._untracked_prediction += 1
+        return files
