@@ -26,6 +26,23 @@ DEFAULT_PROMPT = "Pick up the bar and insert it into the slot"
 INTERFACE = "isaaclab_bar_v1"
 
 
+def _prepare_video_directories(output_dir: Path) -> None:
+    """Create the result folders before recording any rollouts."""
+    for name in ("成功", "失败"):
+        (output_dir / name).mkdir()
+
+
+def _classify_video(video_path: Path, *, success: bool) -> None:
+    """Move a completed rollout video after its result has been recorded."""
+    destination = video_path.parent / ("成功" if success else "失败") / video_path.name
+    try:
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(f"Video already exists: {destination}")
+        video_path.rename(destination)
+    except OSError:
+        LOGGER.exception("Could not classify video %s; check the output directory", video_path)
+
+
 def _numpy(value):
     if isinstance(value, torch.Tensor):
         return value.detach().cpu().numpy()
@@ -177,6 +194,8 @@ def main(*, temporal_ensemble: Callable[[BasePolicy], BasePolicy] | None = None)
         env = gym.make("Bar", cfg=env_cfg).unwrapped
         env.seed(args.seed)
         args.output_dir.mkdir(parents=True, exist_ok=False)
+        if args.save_video:
+            _prepare_video_directories(args.output_dir)
         config = {
             "task": "Bar", "seed": args.seed, "host": args.host, "port": args.port,
             "requested_rollouts": args.num_rollouts, "horizon": args.horizon,
@@ -203,6 +222,8 @@ def main(*, temporal_ensemble: Callable[[BasePolicy], BasePolicy] | None = None)
                 summary = {"completed": len(records), "successes": successes,
                            "success_rate": successes / len(records), "requested": args.num_rollouts}
                 (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+                if video is not None:
+                    _classify_video(video, success=result["success"])
                 LOGGER.info("Rollout %d: %s; success rate %d/%d", index, result["reason"], successes, len(records))
     finally:
         if env is not None:

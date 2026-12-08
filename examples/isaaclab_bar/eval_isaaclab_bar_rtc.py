@@ -291,6 +291,8 @@ def _rollout(env, app, connection, executor, success_term, args, metadata, index
 
 def _evaluate(argv: list[str]) -> None:
     from eval_isaaclab_bar import DEFAULT_PROMPT
+    from eval_isaaclab_bar import _classify_video
+    from eval_isaaclab_bar import _prepare_video_directories
     from isaaclab.app import AppLauncher
 
     parser = argparse.ArgumentParser(description="Evaluate the RTC policy in Isaac Lab's Bar task.")
@@ -356,6 +358,8 @@ def _evaluate(argv: list[str]) -> None:
             env = gym.make("Bar", cfg=cfg).unwrapped
             env.seed(args.seed)
             args.output_dir.mkdir(parents=True)
+            if args.save_video:
+                _prepare_video_directories(args.output_dir)
             run_config = dict(
                 vars(args), output_dir=str(args.output_dir), server_metadata=metadata, control_dt=env.step_dt
             )
@@ -378,6 +382,9 @@ def _evaluate(argv: list[str]) -> None:
                         "requested": args.num_rollouts,
                     }
                     (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+                    if args.save_video:
+                        video = args.output_dir / f"rollout_{index:03d}.mp4"
+                        _classify_video(video, success=result["success"])
                     LOGGER.info(
                         "Rollout %d: %s; successes %d/%d, RTC handoffs %d, chunk waits %d",
                         index,
