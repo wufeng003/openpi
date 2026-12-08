@@ -1,7 +1,7 @@
 """See _CONFIGS for the list of available configs."""
 
 import abc
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import dataclasses
 import difflib
 import logging
@@ -1019,8 +1019,9 @@ if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
 _CONFIGS_DICT = {config.name: config for config in _CONFIGS}
 
 
-def cli() -> TrainConfig:
-    return tyro.extras.overridable_config_cli({k: (k, v) for k, v in _CONFIGS_DICT.items()})
+def cli(*, transform: Callable[[TrainConfig], TrainConfig] | None = None) -> TrainConfig:
+    configs = {k: (k, transform(v) if transform else v) for k, v in _CONFIGS_DICT.items()}
+    return tyro.extras.overridable_config_cli(configs)
 
 
 def get_config(config_name: str) -> TrainConfig:

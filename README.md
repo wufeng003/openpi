@@ -162,6 +162,19 @@ XLA_PYTHON_CLIENT_MEM_FRACTION=0.9 uv run scripts/train.py pi05_libero --exp-nam
 
 The command will log training progress to the console and save checkpoints to the `checkpoints` directory. You can also monitor training progress on the Weights & Biases dashboard. For maximally using the GPU memory, set `XLA_PYTHON_CLIENT_MEM_FRACTION=0.9` before running training -- this enables JAX to use up to 90% of the GPU memory (vs. the default of 75%).
 
+To keep every periodic checkpoint and optionally select the best by training loss, use the separate JAX entry point:
+
+```bash
+uv run scripts/train_best_loss.py pi05_libero --exp-name=my_experiment \
+    --save-interval=5000 --save-best-checkpoint
+```
+
+`--save-interval` sets the interval in completed training steps (default 5000). All periodic checkpoints and the
+final step are retained. The best checkpoint is selected using complete 100-step mean training-loss windows and is
+linked as `best`. Use `--no-save-best-checkpoint` to disable best-checkpoint saving. On resume, changing the interval
+does not remove previously saved periodic checkpoints; disabling best-checkpoint saving leaves any existing `best`
+link untouched.
+
 **Note:** We provide functionality for *reloading* normalization statistics for state / action normalization from pre-training. This can be beneficial if you are fine-tuning to a new task on a robot that was part of our pre-training mixture. For more details on how to reload normalization statistics, see the [norm_stats.md](docs/norm_stats.md) file.
 
 ### 3. Spinning up a policy server and running inference

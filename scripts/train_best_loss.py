@@ -4,6 +4,7 @@ This is a separate entry point from train.py. Each checkpoint stores its loss
 alongside the ordinary OpenPI inference parameters and resumable train state.
 """
 
+import dataclasses
 import functools
 import logging
 import math
@@ -19,6 +20,7 @@ import orbax.checkpoint as ocp
 from plot_loss import LossHistory
 import tqdm_loggable.auto as tqdm
 import train as original_train
+import tyro
 import wandb
 
 import openpi.shared.array_typing as at
@@ -29,31 +31,45 @@ import openpi.training.data_loader as data_loader_lib
 import openpi.training.sharding as sharding
 import openpi.training.utils as training_utils
 
-CHECKPOINT_INTERVAL = 5000
+DEFAULT_CHECKPOINT_INTERVAL = 5000
 LOSS_WINDOW = 100
 MARKER_NAME = ".best_loss_training_v1"
 
 
-def refresh_retention(manager) -> float:
-    """Recover the best full window from disk and prune after the checkpoint commits."""
+@dataclasses.dataclass(frozen=True)
+class BestLossTrainConfig(config_lib.TrainConfig):
+    # Periodic checkpoints are always retained by this entry point.
+    keep_period: tyro.conf.Suppress[int | None] = None
+    # Save a checkpoint when a complete 100-step training-loss window reaches a new low.
+    save_best_checkpoint: bool = True
+
+
+def best_loss_config(config: config_lib.TrainConfig) -> BestLossTrainConfig:
+    values = {field.name: getattr(config, field.name) for field in dataclasses.fields(config_lib.TrainConfig)}
+    # This entry point historically saved every 5000 steps regardless of the shared config.
+    values["save_interval"] = DEFAULT_CHECKPOINT_INTERVAL
+    return BestLossTrainConfig(**values)
+
+
+def refresh_retention(manager, *, save_best_checkpoint: bool) -> float:
+    """Recover the best checkpoint and discard only superseded best-only saves."""
     steps = sorted(manager.all_steps())
-    if not steps:
+    if not steps or not save_best_checkpoint:
         return math.inf
     best_step = None
     best_loss = math.inf
+    best_only_steps = set()
     for step in steps:
         metrics = manager.metrics(step)
         if not metrics or not math.isfinite(float(metrics.get("mean_loss", math.nan))):
             raise ValueError(f"Missing or invalid loss for checkpoint {step}.")
         loss = float(metrics["mean_loss"])
-        if step % LOSS_WINDOW == 0 and metrics["loss_window"] == LOSS_WINDOW and loss < best_loss:
+        if metrics.get("best_only", False):
+            best_only_steps.add(step)
+        if step % LOSS_WINDOW == 0 and metrics.get("loss_window") == LOSS_WINDOW and loss < best_loss:
             best_step, best_loss = step, loss
 
-    periodic = [step for step in steps if step % CHECKPOINT_INTERVAL == 0]
-    keep = set(periodic[-2:])
-    keep.add(steps[-1])  # An older version also saved a final, possibly partial window. Keep it resumable.
     if best_step is not None:
-        keep.add(best_step)
         link = Path(manager.directory) / "best"
         if not link.is_symlink() or link.readlink() != Path(str(best_step)):
             if link.exists() and not link.is_symlink():
@@ -63,9 +79,10 @@ def refresh_retention(manager) -> float:
                 pending.unlink()
             pending.symlink_to(str(best_step), target_is_directory=True)
             pending.replace(link)
-    for step in sorted(set(steps) - keep):
+    # Older checkpoints lack the marker, so changing the interval on resume cannot delete them.
+    for step in sorted(best_only_steps - {best_step, steps[-1]}):
         manager.delete(step)
-    logging.info("Best checkpoint: %s (mean loss %.6f); retained steps: %s", best_step, best_loss, sorted(keep))
+    logging.info("Best checkpoint: %s (mean loss %.6f)", best_step, best_loss)
     return best_loss
 
 
@@ -104,7 +121,17 @@ def open_manager(config):
     return manager, bool(config.resume and manager.all_steps())
 
 
-def save_and_retain(manager, state, data_loader, step: int, mean_loss: float, window_size: int):
+def save_and_retain(
+    manager,
+    state,
+    data_loader,
+    step: int,
+    mean_loss: float,
+    window_size: int,
+    *,
+    best_only: bool,
+    save_best_checkpoint: bool,
+):
     """Finish writing the new checkpoint before removing older checkpoints."""
     if not math.isfinite(mean_loss):
         raise ValueError(f"Step {step} has non-finite mean loss {mean_loss}; checkpoint not saved.")
@@ -115,22 +142,24 @@ def save_and_retain(manager, state, data_loader, step: int, mean_loss: float, wi
             normalize.save(directory / data_config.asset_id, data_config.norm_stats)
 
     with at.disable_typechecking():
-        train_state, params = checkpoints._split_params(state)
+        train_state, params = checkpoints._split_params(state)  # noqa: SLF001
     saved = manager.save(
         step,
         {"assets": save_assets, "train_state": train_state, "params": {"params": params}},
-        metrics={"mean_loss": mean_loss, "loss_window": window_size},
+        metrics={"mean_loss": mean_loss, "loss_window": window_size, "best_only": best_only},
     )
     if not saved:
         raise RuntimeError(f"Checkpoint {step} was not saved; no checkpoints were deleted.")
     manager.wait_until_finished()
 
-    return refresh_retention(manager)
+    return refresh_retention(manager, save_best_checkpoint=save_best_checkpoint)
 
 
-def main(config):
+def main(config: BestLossTrainConfig):
     original_train.init_logging()
     logging.info("Running on: %s", platform.node())
+    if config.save_interval <= 0:
+        raise ValueError("save_interval must be positive.")
     if jax.default_backend() != "gpu":
         raise RuntimeError("JAX did not detect a GPU; check nvidia-smi and the OpenPI JAX environment.")
     if config.batch_size % jax.device_count() != 0:
@@ -148,7 +177,7 @@ def main(config):
     replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
 
     manager, resuming = open_manager(config)
-    best_loss = refresh_retention(manager)
+    best_loss = refresh_retention(manager, save_best_checkpoint=config.save_best_checkpoint)
     original_train.init_wandb(config, resuming=resuming, enabled=config.wandb_enabled)
     data_loader = data_loader_lib.create_data_loader(config, sharding=data_sharding, shuffle=True)
     data_iter = iter(data_loader)
@@ -188,17 +217,31 @@ def main(config):
             wandb.log(reduced, step=completed)
             infos = []
         window_boundary = completed % LOSS_WINDOW == 0
-        if window_boundary or completed == config.num_train_steps:
+        periodic = completed % config.save_interval == 0
+        final = completed == config.num_train_steps
+        if window_boundary or periodic or final:
             mean_loss = float(np.mean(jax.device_get(losses), dtype=np.float64))
             if not math.isfinite(mean_loss):
                 raise ValueError(f"Step {completed} has non-finite mean training loss {mean_loss}.")
-            loss_history.record(completed, mean_loss)
-            logging.info("Step %d: mean training loss %.6f over %d steps", completed, mean_loss, len(losses))
-            if window_boundary:
-                new_best = len(losses) == LOSS_WINDOW and mean_loss < best_loss
-                if new_best or completed % CHECKPOINT_INTERVAL == 0:
-                    best_loss = save_and_retain(manager, state, data_loader, completed, mean_loss, len(losses))
-            losses.clear()
+            if window_boundary or final:
+                loss_history.record(completed, mean_loss)
+                logging.info("Step %d: mean training loss %.6f over %d steps", completed, mean_loss, len(losses))
+            new_best = (
+                config.save_best_checkpoint and window_boundary and len(losses) == LOSS_WINDOW and mean_loss < best_loss
+            )
+            if periodic or final or new_best:
+                best_loss = save_and_retain(
+                    manager,
+                    state,
+                    data_loader,
+                    completed,
+                    mean_loss,
+                    len(losses),
+                    best_only=new_best and not (periodic or final),
+                    save_best_checkpoint=config.save_best_checkpoint,
+                )
+            if window_boundary or final:
+                losses.clear()
         if completed < config.num_train_steps:
             batch = next(data_iter)
     manager.wait_until_finished()
@@ -206,4 +249,4 @@ def main(config):
 
 
 if __name__ == "__main__":
-    main(config_lib.cli())
+    main(config_lib.cli(transform=best_loss_config))
