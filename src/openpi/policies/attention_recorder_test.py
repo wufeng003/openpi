@@ -33,9 +33,9 @@ def test_records_requested_action_positions_and_full_weights(tmp_path, monkeypat
     calls = []
     save_panels = attention_recorder._save_panels  # noqa: SLF001
 
-    def capture(path, camera, image, maps, labels, vmax):
-        calls.append((camera, maps, labels, vmax))
-        save_panels(path, camera, image, maps, labels, vmax)
+    def capture(path, camera, image, maps, labels, vmax, *, prediction_number):
+        calls.append((camera, maps, labels, vmax, prediction_number))
+        save_panels(path, camera, image, maps, labels, vmax, prediction_number=prediction_number)
 
     monkeypatch.setattr(attention_recorder, "_save_panels", capture)
     recorder = attention_recorder.BarAttentionRecorder(tmp_path / "recording")
@@ -52,6 +52,7 @@ def test_records_requested_action_positions_and_full_weights(tmp_path, monkeypat
     assert left[2] == ["Original", "Action 1", "Action 5", "Mean actions 1-5"]
     assert right[2] == ["Original", "Action 1", "Action 7 (last)", "Mean actions 1-5"]
     assert left[3] == right[3]
+    assert [call[4] for call in calls] == [1, 1, 2, 2, 1, 1]
 
     root = tmp_path / "recording" / "evaluation_first" / "rollout_0002"
     first = root / "rollout_0002_prediction_0001"

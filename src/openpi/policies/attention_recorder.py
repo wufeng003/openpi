@@ -34,13 +34,25 @@ def _overlay(image: np.ndarray, weights: np.ndarray, vmax: float) -> np.ndarray:
 
 
 def _save_panels(
-    path: Path | io.BytesIO, camera: str, image: np.ndarray, maps: list[np.ndarray], labels: list[str], vmax: float
+    path: Path | io.BytesIO,
+    camera: str,
+    image: np.ndarray,
+    maps: list[np.ndarray],
+    labels: list[str],
+    vmax: float,
+    *,
+    prediction_number: int,
 ) -> None:
     height, width = image.shape[:2]
     header_height, label_height = 34, 26
     canvas = Image.new("RGB", (width * 4, header_height + label_height + height), "white")
     draw = ImageDraw.Draw(canvas)
-    draw.text((8, 7), f"{camera}  |  Layer 18  |  Denoising step 10", fill="black", font=_font(16))
+    draw.text(
+        (8, 7),
+        f"{camera}  |  Prediction {prediction_number}  |  Layer 18  |  Denoising step 10",
+        fill="black",
+        font=_font(16),
+    )
     for index, (label, panel) in enumerate(
         zip(labels, [image, *(_overlay(image, m, vmax) for m in maps)], strict=True)
     ):
@@ -139,6 +151,7 @@ class BarAttentionRecorder:
             selected[0],
             ["Original", "Action 1", "Action 5", "Mean actions 1-5"],
             vmax,
+            prediction_number=prediction_number,
         )
         _save_panels(
             destinations["right.png"],
@@ -147,6 +160,7 @@ class BarAttentionRecorder:
             selected[1],
             ["Original", "Action 1", "Action 5", "Mean actions 1-5"],
             vmax,
+            prediction_number=prediction_number,
         )
         np.savez_compressed(
             destinations["attention.npz"],
