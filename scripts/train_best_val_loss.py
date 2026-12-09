@@ -267,8 +267,8 @@ def train(config, manager, train_dataset, val_dataset, val_indices, data_config)
 
 def main(config: config_lib.TrainConfig) -> None:
     original_train.init_logging()
-    if config.name != "pi05_isaaclab_bar_lora":
-        raise ValueError(f"Expected pi05_isaaclab_bar_lora, got {config.name}.")
+    if config.name not in config_lib.ISAACLAB_BAR_CONFIG_NAMES:
+        raise ValueError(f"Expected one of {config_lib.ISAACLAB_BAR_CONFIG_NAMES}, got {config.name}.")
     if jax.default_backend() != "gpu" or jax.process_count() != 1:
         raise RuntimeError("Expected one JAX training process with a GPU.")
     if config.batch_size <= 0 or config.batch_size % jax.device_count() != 0:

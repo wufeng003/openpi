@@ -201,8 +201,16 @@ class RTCPolicy:
 
 
 def _serve(argv: list[str]) -> None:
+    from openpi.training import config as config_lib
+
     parser = argparse.ArgumentParser(description="Serve a JAX Pi0.5 Bar checkpoint with RTC.")
     parser.add_argument("--checkpoint", required=True, type=Path)
+    parser.add_argument(
+        "--config",
+        choices=config_lib.ISAACLAB_BAR_CONFIG_NAMES,
+        default=config_lib.ISAACLAB_BAR_CONFIG_NAMES[0],
+        help="Training config used by the checkpoint.",
+    )
     parser.add_argument("--port", type=int, default=8001)
     parser.add_argument("--max-guidance", type=float, default=5.0)
     attention_options = parser.add_mutually_exclusive_group()
@@ -218,9 +226,8 @@ def _serve(argv: list[str]) -> None:
 
     from openpi.policies.policy_config import create_trained_policy
     from openpi.serving.websocket_policy_server import WebsocketPolicyServer
-    from openpi.training.config import get_config
 
-    config = get_config("pi05_isaaclab_bar_lora")
+    config = config_lib.get_config(args.config)
     policy = create_trained_policy(config, args.checkpoint)
     if not args.no_attention:
         fallback = args.attention_dir or DEFAULT_ATTENTION_FALLBACK

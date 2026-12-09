@@ -110,6 +110,9 @@ class ModelTransformFactory(GroupFactory):
 
     # If provided, will determine the default prompt that be used by the model.
     default_prompt: str | None = None
+    resize_images: _transforms.DataTransformFn = dataclasses.field(
+        default_factory=lambda: _transforms.ResizeImages(224, 224)
+    )
 
     def __call__(self, model_config: _model.BaseModelConfig) -> _transforms.Group:
         match model_config.model_type:
@@ -117,7 +120,7 @@ class ModelTransformFactory(GroupFactory):
                 return _transforms.Group(
                     inputs=[
                         _transforms.InjectDefaultPrompt(self.default_prompt),
-                        _transforms.ResizeImages(224, 224),
+                        self.resize_images,
                         _transforms.TokenizePrompt(
                             _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
                         ),
@@ -129,7 +132,7 @@ class ModelTransformFactory(GroupFactory):
                 return _transforms.Group(
                     inputs=[
                         _transforms.InjectDefaultPrompt(self.default_prompt),
-                        _transforms.ResizeImages(224, 224),
+                        self.resize_images,
                         _transforms.TokenizePrompt(
                             _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
                             discrete_state_input=model_config.discrete_state_input,
@@ -149,7 +152,7 @@ class ModelTransformFactory(GroupFactory):
                 return _transforms.Group(
                     inputs=[
                         _transforms.InjectDefaultPrompt(self.default_prompt),
-                        _transforms.ResizeImages(224, 224),
+                        self.resize_images,
                         _transforms.TokenizeFASTInputs(
                             tokenizer_cls(model_config.max_token_len, **tokenizer_kwargs),
                         ),
@@ -283,6 +286,8 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
 class LeRobotIsaacLabBarDataConfig(DataConfigFactory):
     """Read dual-arm Bar demonstrations converted by the Isaac Lab example."""
 
+    center_crop: tyro.conf.Suppress[bool] = False
+
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
         repack = _transforms.Group(
@@ -294,6 +299,11 @@ class LeRobotIsaacLabBarDataConfig(DataConfigFactory):
                 "prompt": "prompt",
             })]
         )
+        model_transforms = (
+            ModelTransformFactory(resize_images=_transforms.CenterCropResizeImages(224, 224))
+            if self.center_crop
+            else ModelTransformFactory()
+        )
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
             repack_transforms=repack,
@@ -301,7 +311,7 @@ class LeRobotIsaacLabBarDataConfig(DataConfigFactory):
                 inputs=[isaaclab_bar_policy.IsaacLabBarInputs()],
                 outputs=[isaaclab_bar_policy.IsaacLabBarOutputs()],
             ),
-            model_transforms=ModelTransformFactory()(model_config),
+            model_transforms=model_transforms(model_config),
         )
 
 
@@ -583,25 +593,34 @@ class TrainConfig:
             raise ValueError("Cannot resume and overwrite at the same time.")
 
 
+_ISAACLAB_BAR_LORA = TrainConfig(
+    name="pi05_isaaclab_bar_lora",
+    model=pi0_config.Pi0Config(
+        pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+    ),
+    data=LeRobotIsaacLabBarDataConfig(repo_id="local/isaaclab_bar", base_config=DataConfig(prompt_from_task=True)),
+    weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+    freeze_filter=pi0_config.Pi0Config(
+        pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+    ).get_freeze_filter(),
+    ema_decay=None,
+    batch_size=8,
+    wandb_enabled=False,
+    policy_metadata={"interface": "isaaclab_bar_v1"},
+)
+_ISAACLAB_BAR_LORA_CENTER_CROP = dataclasses.replace(
+    _ISAACLAB_BAR_LORA,
+    name="pi05_isaaclab_bar_lora_center_crop",
+    data=dataclasses.replace(_ISAACLAB_BAR_LORA.data, center_crop=True),
+    policy_metadata={"interface": "isaaclab_bar_v1", "image_resize": "center_crop"},
+)
+ISAACLAB_BAR_CONFIG_NAMES = (_ISAACLAB_BAR_LORA.name, _ISAACLAB_BAR_LORA_CENTER_CROP.name)
+
+
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
-    TrainConfig(
-        name="pi05_isaaclab_bar_lora",
-        model=pi0_config.Pi0Config(
-            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
-        ),
-        data=LeRobotIsaacLabBarDataConfig(
-            repo_id="local/isaaclab_bar", base_config=DataConfig(prompt_from_task=True)
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        freeze_filter=pi0_config.Pi0Config(
-            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
-        ).get_freeze_filter(),
-        ema_decay=None,
-        batch_size=8,
-        wandb_enabled=False,
-        policy_metadata={"interface": "isaaclab_bar_v1"},
-    ),
+    _ISAACLAB_BAR_LORA,
+    _ISAACLAB_BAR_LORA_CENTER_CROP,
     #
     # Inference Aloha configs.
     #

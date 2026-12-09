@@ -7,6 +7,8 @@ import flax.traverse_util as traverse_util
 import jax
 import numpy as np
 from openpi_client import image_tools
+from PIL import Image
+from PIL import ImageOps
 
 from openpi.models import tokenizer as _tokenizer
 from openpi.shared import array_typing as at
@@ -188,6 +190,21 @@ class ResizeImages(DataTransformFn):
 
     def __call__(self, data: DataDict) -> DataDict:
         data["image"] = {k: image_tools.resize_with_pad(v, self.height, self.width) for k, v in data["image"].items()}
+        return data
+
+
+@dataclasses.dataclass(frozen=True)
+class CenterCropResizeImages(DataTransformFn):
+    """Crop each image to the target aspect ratio, then resize it without padding."""
+
+    height: int
+    width: int
+
+    def __call__(self, data: DataDict) -> DataDict:
+        data["image"] = {
+            key: np.asarray(ImageOps.fit(Image.fromarray(image), (self.width, self.height), Image.Resampling.BILINEAR))
+            for key, image in data["image"].items()
+        }
         return data
 
 
