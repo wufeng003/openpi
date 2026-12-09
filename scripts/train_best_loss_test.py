@@ -49,10 +49,11 @@ def test_cli_accepts_checkpoint_options(monkeypatch, flag, save_best):
     monkeypatch.setattr(
         sys,
         "argv",
-        ["train_best_loss.py", "debug", "--save-interval=75", flag],
+        ["train_best_loss.py", "debug", "--save-interval=75", "--save-start-step=120", flag],
     )
     config = training.config_lib.cli(transform=training.best_loss_config)
     assert config.save_interval == 75
+    assert config.save_start_step == 120
     assert config.save_best_checkpoint is save_best
 
 
@@ -83,14 +84,16 @@ def test_resume_preserves_existing_checkpoints_when_interval_changes(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("save_best", "expected_saves", "expected_retained"),
+    ("start_step", "save_best", "expected_saves", "expected_retained"),
     [
-        (True, [75, 100, 150, 200, 220], [75, 150, 200, 220]),
-        (False, [75, 150, 220], [75, 150, 220]),
+        (0, True, [75, 100, 150, 200, 220], [75, 150, 200, 220]),
+        (0, False, [75, 150, 220], [75, 150, 220]),
+        (120, True, [120, 195, 200, 220], [120, 195, 200, 220]),
+        (120, False, [120, 195, 220], [120, 195, 220]),
     ],
 )
 def test_training_saves_at_arbitrary_intervals_and_final_step(
-    monkeypatch, tmp_path, save_best, expected_saves, expected_retained
+    monkeypatch, tmp_path, start_step, save_best, expected_saves, expected_retained
 ):
     manager = FakeManager(tmp_path)
     config = dataclasses.replace(
@@ -99,6 +102,7 @@ def test_training_saves_at_arbitrary_intervals_and_final_step(
         num_train_steps=220,
         log_interval=1000,
         save_interval=75,
+        save_start_step=start_step,
         save_best_checkpoint=save_best,
         overwrite=False,
     )
@@ -217,5 +221,18 @@ def test_invalid_save_interval_is_rejected(tmp_path):
         save_interval=0,
     )
     with pytest.raises(ValueError, match="save_interval must be positive"):
+        training.main(config)
+    assert not any(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("save_start_step", [-1, 221])
+def test_invalid_save_start_step_is_rejected(tmp_path, save_start_step):
+    config = dataclasses.replace(
+        training.best_loss_config(training.config_lib.get_config("debug")),
+        checkpoint_base_dir=str(tmp_path),
+        num_train_steps=220,
+        save_start_step=save_start_step,
+    )
+    with pytest.raises(ValueError, match="save_start_step must be between 0 and num_train_steps"):
         training.main(config)
     assert not any(tmp_path.iterdir())

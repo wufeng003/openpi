@@ -40,6 +40,8 @@ MARKER_NAME = ".best_loss_training_v1"
 class BestLossTrainConfig(config_lib.TrainConfig):
     # Periodic checkpoints are always retained by this entry point.
     keep_period: tyro.conf.Suppress[int | None] = None
+    # First completed step to save, then save periodically from there. 0 keeps the original schedule.
+    save_start_step: int = 0
     # Save a checkpoint when a complete 100-step training-loss window reaches a new low.
     save_best_checkpoint: bool = True
 
@@ -160,14 +162,16 @@ def main(config: BestLossTrainConfig):
     logging.info("Running on: %s", platform.node())
     if config.save_interval <= 0:
         raise ValueError("save_interval must be positive.")
+    if config.num_train_steps <= 0:
+        raise ValueError("num_train_steps must be positive.")
+    if not 0 <= config.save_start_step <= config.num_train_steps:
+        raise ValueError("save_start_step must be between 0 and num_train_steps.")
     if jax.default_backend() != "gpu":
         raise RuntimeError("JAX did not detect a GPU; check nvidia-smi and the OpenPI JAX environment.")
     if config.batch_size % jax.device_count() != 0:
         raise ValueError("Batch size must be divisible by the number of JAX devices.")
     if jax.process_count() != 1:
         raise ValueError("train_best_loss.py currently supports one training process only.")
-    if config.num_train_steps <= 0:
-        raise ValueError("num_train_steps must be positive.")
 
     jax.config.update("jax_compilation_cache_dir", str(epath.Path("~/.cache/jax").expanduser()))
     rng = jax.random.key(config.seed)
@@ -217,7 +221,8 @@ def main(config: BestLossTrainConfig):
             wandb.log(reduced, step=completed)
             infos = []
         window_boundary = completed % LOSS_WINDOW == 0
-        periodic = completed % config.save_interval == 0
+        can_save = completed >= config.save_start_step
+        periodic = can_save and (completed - config.save_start_step) % config.save_interval == 0
         final = completed == config.num_train_steps
         if window_boundary or periodic or final:
             mean_loss = float(np.mean(jax.device_get(losses), dtype=np.float64))
@@ -227,7 +232,11 @@ def main(config: BestLossTrainConfig):
                 loss_history.record(completed, mean_loss)
                 logging.info("Step %d: mean training loss %.6f over %d steps", completed, mean_loss, len(losses))
             new_best = (
-                config.save_best_checkpoint and window_boundary and len(losses) == LOSS_WINDOW and mean_loss < best_loss
+                can_save
+                and config.save_best_checkpoint
+                and window_boundary
+                and len(losses) == LOSS_WINDOW
+                and mean_loss < best_loss
             )
             if periodic or final or new_best:
                 best_loss = save_and_retain(
