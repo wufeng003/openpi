@@ -76,8 +76,8 @@ class BarAttentionRecorder:
     def save(self, observation, attention, *, context: dict | None = None, return_files: bool = False):
         """Save locally, or return the files for the evaluation client to save."""
         weights = np.asarray(attention, dtype=np.float32)
-        if weights.ndim != 3 or weights.shape[0] != 1 or weights.shape[1] < 5:
-            raise ValueError(f"Expected attention [1, at least 5 actions, source tokens], got {weights.shape}")
+        if weights.ndim != 3 or weights.shape[0] != 1 or weights.shape[1] < 10:
+            raise ValueError(f"Expected attention [1, at least 10 actions, source tokens], got {weights.shape}")
         weights = weights[0]
         if not np.isfinite(weights).all() or np.any(weights < 0):
             raise ValueError("Attention contains non-finite or negative weights")
@@ -102,8 +102,8 @@ class BarAttentionRecorder:
 
         camera_maps = weights[:, : len(_CAMERAS) * tokens_per_camera].reshape(weights.shape[0], len(_CAMERAS), *grid)
         selected = (
-            [camera_maps[0, 0], camera_maps[4, 0], camera_maps[:5, 0].mean(axis=0)],
-            [camera_maps[0, 1], camera_maps[4, 1], camera_maps[:5, 1].mean(axis=0)],
+            [camera_maps[0, 0], camera_maps[9, 0], camera_maps[:10, 0].mean(axis=0)],
+            [camera_maps[0, 1], camera_maps[9, 1], camera_maps[:10, 1].mean(axis=0)],
         )
         vmax = max(float(m.max()) for group in selected for m in group)
         if vmax <= 0:
@@ -149,7 +149,7 @@ class BarAttentionRecorder:
             "zed_left",
             images[0],
             selected[0],
-            ["Original", "Action 1", "Action 5", "Mean actions 1-5"],
+            ["Original", "Action 1", "Action 10", "Mean actions 1-10"],
             vmax,
             prediction_number=prediction_number,
         )
@@ -158,7 +158,7 @@ class BarAttentionRecorder:
             "zed_right",
             images[1],
             selected[1],
-            ["Original", "Action 1", "Action 5", "Mean actions 1-5"],
+            ["Original", "Action 1", "Action 10", "Mean actions 1-10"],
             vmax,
             prediction_number=prediction_number,
         )

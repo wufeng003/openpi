@@ -19,11 +19,11 @@ def _example():
     }
     masks = {key: np.array([value]) for key, value in zip(model_lib.IMAGE_KEYS, (True, True, False), strict=True)}
     obs = SimpleNamespace(images=images, image_masks=masks, tokenized_prompt=np.zeros((1, 20), dtype=np.int32))
-    # Seven action queries makes the fifth and last queries distinguishable.
-    weights = np.zeros((1, 7, 3 * 256 + 20 + 7), dtype=np.float32)
-    for action in range(7):
+    # Twelve action queries distinguish the tenth action from the fifth and last.
+    weights = np.zeros((1, 12, 3 * 256 + 20 + 12), dtype=np.float32)
+    for action in range(12):
         weights[0, action, 3] = (action + 1) / 20
-        weights[0, action, 256 + 9] = (7 - action) / 20
+        weights[0, action, 256 + 9] = (12 - action) / 20
         weights[0, action, 3 * 256] = 0.6
     return obs, weights
 
@@ -47,10 +47,10 @@ def test_records_requested_action_positions_and_full_weights(tmp_path, monkeypat
     left, right = calls[:2]
     assert left[0] == "zed_left"
     assert right[0] == "zed_right"
-    np.testing.assert_allclose([m[0, 3] for m in left[1]], [0.05, 0.25, 0.15])
-    np.testing.assert_allclose([m[0, 9] for m in right[1]], [0.35, 0.05, 0.25])
-    assert left[2] == ["Original", "Action 1", "Action 5", "Mean actions 1-5"]
-    assert right[2] == ["Original", "Action 1", "Action 7 (last)", "Mean actions 1-5"]
+    np.testing.assert_allclose([m[0, 3] for m in left[1]], [0.05, 0.5, 0.275])
+    np.testing.assert_allclose([m[0, 9] for m in right[1]], [0.6, 0.15, 0.375])
+    assert left[2] == ["Original", "Action 1", "Action 10", "Mean actions 1-10"]
+    assert right[2] == ["Original", "Action 1", "Action 10", "Mean actions 1-10"]
     assert left[3] == right[3]
     assert [call[4] for call in calls] == [1, 1, 2, 2, 1, 1]
 
@@ -67,12 +67,18 @@ def test_records_requested_action_positions_and_full_weights(tmp_path, monkeypat
         assert saved["layer"] == 18
         assert saved["denoising_step"] == 10
     report = json.loads((first / "attention.json").read_text())
-    assert report["action_count"] == 7
+    assert report["action_count"] == 12
     assert report["layer_one_based"] == 18
     assert report["evaluation_id"] == "evaluation_first"
     assert report["rollout_one_based"] == 2
     assert report["prediction_one_based"] == 1
     assert report["simulation_step_zero_based"] == 0
+
+
+def test_recorder_requires_at_least_ten_actions(tmp_path):
+    obs, weights = _example()
+    with pytest.raises(ValueError, match="at least 10 actions"):
+        attention_recorder.BarAttentionRecorder(tmp_path).save(obs, weights[:, :9, :])
 
 
 def test_reuses_root_but_never_overwrites_predictions(tmp_path):

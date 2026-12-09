@@ -9,8 +9,8 @@ attention_rtc_01/
 └── evaluation_20261208_143000_唯一编号/
     ├── rollout_0001/
     │   ├── rollout_0001_prediction_0001/  # 第 1 回合、第 1 次预测
-    │   │   ├── left.png                  # 左：原图、第 1 个、第 5 个、前 5 个平均
-    │   │   ├── right.png                 # 右：原图、第 1 个、最后一个、前 5 个平均
+    │   │   ├── left.png                  # 左：原图、第 1 个、第 10 个、前 10 个平均
+    │   │   ├── right.png                 # 右：原图、第 1 个、第 10 个、前 10 个平均
     │   │   ├── attention.npz             # 完整权重、模型输入图像及相机掩码
     │   │   └── attention.json            # 回合、预测次数、仿真步数和统计信息
     │   └── rollout_0001_prediction_0002/ # 第 1 回合、第 2 次预测

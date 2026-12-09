@@ -74,8 +74,8 @@ class Policy(BasePolicy):
             raise ValueError("Attention recording requires the JAX Pi0.5 Bar model")
         if self._metadata.get("interface") != "isaaclab_bar_v1":
             raise ValueError("Attention recording currently supports the Isaac Lab Bar interface only")
-        if self._model.PaliGemma.llm.module.configs[0].depth != 18 or self._model.action_horizon < 5:
-            raise ValueError("Attention recording requires 18 layers and an action horizon of at least 5")
+        if self._model.PaliGemma.llm.module.configs[0].depth != 18 or self._model.action_horizon < 10:
+            raise ValueError("Attention recording requires 18 layers and an action horizon of at least 10")
         if self._sample_kwargs.get("num_steps", 10) != 10:
             raise ValueError("Attention recording requires exactly 10 denoising steps")
         self._sample_actions_with_attention = nnx_utils.module_jit(self._model.sample_actions_with_attention)
