@@ -224,6 +224,7 @@ def train(config, manager, train_dataset, val_dataset, val_indices, data_config)
     )
 
     start = int(state.step)
+    image_sampler = original_train.AugmentationImageSampler(config, train_rng, mesh, start_step=start)
     loss_history = LossHistory(Path(manager.directory), restored_step=start)
     train_iter = iter(train_loader)
     progress = tqdm.tqdm(range(start + 1, config.num_train_steps + 1), initial=start, total=config.num_train_steps)
@@ -231,6 +232,7 @@ def train(config, manager, train_dataset, val_dataset, val_indices, data_config)
     train_losses = []
     for step in progress:
         batch = next(train_iter)
+        image_sampler.maybe_save(batch[0], step=step - 1)
         with sharding.set_mesh(mesh):
             state, info = ptrain(train_rng, state, batch)
         infos.append(info)

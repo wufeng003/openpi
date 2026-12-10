@@ -205,11 +205,13 @@ def main(config: BestLossTrainConfig):
     )
 
     start = int(state.step)
+    image_sampler = original_train.AugmentationImageSampler(config, train_rng, mesh, start_step=start)
     loss_history = LossHistory(Path(manager.directory), restored_step=start)
     pbar = tqdm.tqdm(range(start, config.num_train_steps), initial=start, total=config.num_train_steps)
     infos = []
     losses = []
     for step in pbar:
+        image_sampler.maybe_save(batch[0], step=step)
         with sharding.set_mesh(mesh):
             state, info = ptrain_step(train_rng, state, batch)
         infos.append(info)
