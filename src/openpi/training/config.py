@@ -596,7 +596,10 @@ class TrainConfig:
 _ISAACLAB_BAR_LORA = TrainConfig(
     name="pi05_isaaclab_bar_lora",
     model=pi0_config.Pi0Config(
-        pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+        pi05=True,
+        paligemma_variant="gemma_2b_lora",
+        action_expert_variant="gemma_300m_lora",
+        extra_geometric_augmentation_keys=("left_wrist_0_rgb",),
     ),
     data=LeRobotIsaacLabBarDataConfig(repo_id="local/isaaclab_bar", base_config=DataConfig(prompt_from_task=True)),
     weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
