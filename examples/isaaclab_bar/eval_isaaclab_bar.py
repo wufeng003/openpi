@@ -109,6 +109,14 @@ def _archive_rollout(
     if save_attention:
         with contextlib.suppress(OSError):
             (output_dir / ".attention_pending").rmdir()
+        if success is not None:
+            try:
+                from attention_overview import save_attention_overview
+
+                overview = save_attention_overview(directory / f"{stem}_热力图", stem)
+                LOGGER.info("Saved attention overview: %s", overview)
+            except Exception:
+                LOGGER.exception("Could not create attention overview for %s; original files were retained", stem)
     return directory
 
 
