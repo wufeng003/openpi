@@ -1,6 +1,7 @@
 import dataclasses
 import functools
 import logging
+import pathlib
 import platform
 from typing import Any
 
@@ -13,6 +14,7 @@ import jax.experimental
 import jax.numpy as jnp
 import numpy as np
 import optax
+from PIL import Image
 import tqdm_loggable.auto as tqdm
 import wandb
 
@@ -26,6 +28,30 @@ import openpi.training.optimizer as _optimizer
 import openpi.training.sharding as sharding
 import openpi.training.utils as training_utils
 import openpi.training.weight_loaders as _weight_loaders
+
+
+def capture_augmented_images(rng, observation, *, step, sample_index, extra_geometric_augmentation_keys):
+    """Reproduce the training augmentation for a sampled stereo pair from the full batch."""
+    train_rng = jax.random.fold_in(rng, step)
+    preprocess_rng = jax.random.split(train_rng, 3)[0]
+    augmented = _model.preprocess_observation(
+        preprocess_rng,
+        observation,
+        train=True,
+        extra_geometric_augmentation_keys=extra_geometric_augmentation_keys,
+    )
+    return {
+        "zed_left": augmented.images["base_0_rgb"][sample_index],
+        "zed_right": augmented.images["left_wrist_0_rgb"][sample_index],
+    }
+
+
+def save_augmented_images(images, output_dir, *, step, sample_index):
+    output_dir = pathlib.Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for camera, image in images.items():
+        pixels = np.rint(np.clip((np.asarray(image) + 1.0) * 127.5, 0, 255)).astype(np.uint8)
+        Image.fromarray(pixels).save(output_dir / f"step_{step:07d}_sample_{sample_index:03d}_{camera}.png")
 
 
 def init_logging():
@@ -248,6 +274,22 @@ def main(config: _config.TrainConfig):
     )
 
     start_step = int(train_state.step)
+    sample_interval = config.augmentation_image_save_interval
+    if sample_interval and config.name not in _config.ISAACLAB_BAR_CONFIG_NAMES:
+        logging.warning("Augmentation image sampling is only supported for IsaacLab bar configs; disabling it.")
+        sample_interval = 0
+    if sample_interval and jax.process_count() != 1:
+        logging.warning("Augmentation image sampling is only supported for single-host training; disabling it.")
+        sample_interval = 0
+    if sample_interval:
+        sample_dir = pathlib.Path("training_image_samples") / config.name / config.exp_name
+        logging.info("Saving augmented stereo images every %d steps to %s", sample_interval, sample_dir.resolve())
+        capture_images = jax.jit(
+            functools.partial(
+                capture_augmented_images,
+                extra_geometric_augmentation_keys=config.model.extra_geometric_augmentation_keys,
+            )
+        )
     pbar = tqdm.tqdm(
         range(start_step, config.num_train_steps),
         initial=start_step,
@@ -257,6 +299,17 @@ def main(config: _config.TrainConfig):
 
     infos = []
     for step in pbar:
+        if sample_interval and (step == start_step or step % sample_interval == 0):
+            sample_index = int(
+                np.random.default_rng(np.random.SeedSequence([config.seed, step])).integers(config.batch_size)
+            )
+            with sharding.set_mesh(mesh):
+                images = capture_images(train_rng, batch[0], step=step, sample_index=sample_index)
+            try:
+                save_augmented_images(jax.device_get(images), sample_dir, step=step, sample_index=sample_index)
+            except OSError:
+                logging.exception("Could not save augmented training images; disabling image sampling.")
+                sample_interval = 0
         with sharding.set_mesh(mesh):
             train_state, info = ptrain_step(train_rng, train_state, batch)
         infos.append(info)

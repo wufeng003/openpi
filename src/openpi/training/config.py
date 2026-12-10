@@ -551,6 +551,8 @@ class TrainConfig:
     log_interval: int = 100
     # How often (in steps) to save checkpoints.
     save_interval: int = 1000
+    # IsaacLab JAX only: save a random augmented stereo pair at this interval; 0 disables saving.
+    augmentation_image_save_interval: int = 0
     # If set, any existing checkpoints matching step % keep_period == 0 will not be deleted.
     keep_period: int | None = 5000
 
@@ -591,6 +593,8 @@ class TrainConfig:
     def __post_init__(self) -> None:
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
+        if self.augmentation_image_save_interval < 0:
+            raise ValueError("augmentation_image_save_interval must be non-negative.")
 
 
 _ISAACLAB_BAR_LORA = TrainConfig(
@@ -608,6 +612,7 @@ _ISAACLAB_BAR_LORA = TrainConfig(
     ).get_freeze_filter(),
     ema_decay=None,
     batch_size=8,
+    augmentation_image_save_interval=1000,
     wandb_enabled=False,
     policy_metadata={"interface": "isaaclab_bar_v1"},
 )
