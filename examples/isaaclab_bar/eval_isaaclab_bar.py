@@ -109,7 +109,16 @@ def _archive_rollout(
     if save_attention:
         with contextlib.suppress(OSError):
             (output_dir / ".attention_pending").rmdir()
-        if success is not None:
+    return directory
+
+
+def _save_attention_overviews(output_dir: Path) -> None:
+    """Generate overviews for completed rollouts after the evaluation finishes."""
+    for category in ("成功", "失败"):
+        for directory in sorted((output_dir / category).glob("rollout_*")):
+            if not directory.is_dir():
+                continue
+            stem = directory.name
             try:
                 from attention_overview import save_attention_overview
 
@@ -117,7 +126,6 @@ def _archive_rollout(
                 LOGGER.info("Saved attention overview: %s", overview)
             except Exception:
                 LOGGER.exception("Could not create attention overview for %s; original files were retained", stem)
-    return directory
 
 
 def _numpy(value):
@@ -335,6 +343,9 @@ def main(*, temporal_ensemble: Callable[[BasePolicy], BasePolicy] | None = None)
                     save_video=video is not None, save_attention=attention_enabled,
                 )
                 LOGGER.info("Rollout %d: %s; success rate %d/%d", index, result["reason"], successes, len(records))
+            else:
+                if attention_enabled:
+                    _save_attention_overviews(args.output_dir)
     finally:
         if env is not None:
             env.close()

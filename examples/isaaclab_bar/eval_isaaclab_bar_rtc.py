@@ -394,6 +394,7 @@ def _evaluate(argv: list[str]) -> None:
     from eval_isaaclab_bar import _check_attention_server
     from eval_isaaclab_bar import _new_attention_run_id
     from eval_isaaclab_bar import _prepare_video_directories
+    from eval_isaaclab_bar import _save_attention_overviews
     from isaaclab.app import AppLauncher
 
     parser = argparse.ArgumentParser(description="Evaluate the RTC policy in Isaac Lab's Bar task.")
@@ -527,6 +528,9 @@ def _evaluate(argv: list[str]) -> None:
                         len(result["rtc_handoffs"]),
                         result["chunk_waits"],
                     )
+                else:
+                    if attention_enabled:
+                        _save_attention_overviews(args.output_dir)
         finally:
             if env is not None:
                 env.close()
