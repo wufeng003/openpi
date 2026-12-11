@@ -625,13 +625,23 @@ _ISAACLAB_BAR_LORA_CENTER_CROP = dataclasses.replace(
     data=dataclasses.replace(_ISAACLAB_BAR_LORA.data, center_crop=True),
     policy_metadata={"interface": "isaaclab_bar_v1", "image_resize": "center_crop"},
 )
-ISAACLAB_BAR_CONFIG_NAMES = (_ISAACLAB_BAR_LORA.name, _ISAACLAB_BAR_LORA_CENTER_CROP.name)
+_ISAACLAB_BAR_100_LORA = dataclasses.replace(
+    _ISAACLAB_BAR_LORA,
+    name="pi05_isaaclab_bar_100_lora",
+    data=dataclasses.replace(_ISAACLAB_BAR_LORA.data, repo_id="local/isaaclab_bar_100"),
+)
+ISAACLAB_BAR_CONFIG_NAMES = (
+    _ISAACLAB_BAR_LORA.name,
+    _ISAACLAB_BAR_LORA_CENTER_CROP.name,
+    _ISAACLAB_BAR_100_LORA.name,
+)
 
 
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
     _ISAACLAB_BAR_LORA,
     _ISAACLAB_BAR_LORA_CENTER_CROP,
+    _ISAACLAB_BAR_100_LORA,
     #
     # Inference Aloha configs.
     #
